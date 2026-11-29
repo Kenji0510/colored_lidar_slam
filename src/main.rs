@@ -607,10 +607,10 @@ fn main() -> Result<()> {
     let mut visual_aligner = VisualAligner::new(VisualAlignmentConfig::default());
 
     let camera_from_lidar = build_camera_from_lidar(
-        Vector3::new(0.01, 0.2, 0.035), // カメラ位置 [m]
+        Vector3::new(0.01, 0.0, 0.035), // カメラ位置 [m]
         -1.0,                           // roll [deg]（未確定）
-        -0.95,                          // pitch [deg] 0.18
-        -0.28,                          // yaw [deg]
+        1.0,                          // pitch [deg] 0.18
+        1.0,                          // yaw [deg]
     );
     // GlobalMap の各セルは、スコア（距離 × 角度 × 露光 × 鮮鋭さ）が最も高い 1 回の観測の色を持つ。
     // 暗すぎる・ブレすぎる・白飛びの多い画像のフレームでは色を付けない。
@@ -1707,16 +1707,18 @@ fn main() -> Result<()> {
             log::info!("Frame {i}: colored frame cloud not saved (no colored points)");
             None
         } else {
-            let relative_path = format!("{FRAME_COLORED_CLOUD_SUBDIR}/{pcd_file_name}");
-            let path = format!("{save_dir}/{relative_path}");
-            save_pcd_xyzrgb(&frame_colored_cloud, &path)?;
-            log::debug!(
-                "Frame {i}: saved colored frame cloud {} → {} voxels → {}",
-                colored_count,
-                frame_colored_cloud.len(),
-                path,
-            );
-            Some(relative_path)
+            // フレームごとの色付き点群の保存は無効化中。
+            // let relative_path = format!("{FRAME_COLORED_CLOUD_SUBDIR}/{pcd_file_name}");
+            // let path = format!("{save_dir}/{relative_path}");
+            // save_pcd_xyzrgb(&frame_colored_cloud, &path)?;
+            // log::debug!(
+            //     "Frame {i}: saved colored frame cloud {} → {} voxels → {}",
+            //     colored_count,
+            //     frame_colored_cloud.len(),
+            //     path,
+            // );
+            // Some(relative_path)
+            None
         };
 
         // --- 最終の色付き点群の候補として貯める（使う点は最後に区画ごとに選ぶ） ---

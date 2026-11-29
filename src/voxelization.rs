@@ -1,11 +1,12 @@
 use crate::types::{ColoredPoint, PointXYZRGB};
 use crate::voxel_map::{VoxelCell, VoxelMap, voxel_key};
 use nalgebra::{Point3, Vector3};
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use nohash_hasher::IntMap;
 use rayon::prelude::*;
 
-type FastMap<V> = IntMap<u64, V>;
+type FastMap<V> = FxHashMap<u64, V>;
 
 #[derive(Clone, Debug)]
 struct VoxelStat {
