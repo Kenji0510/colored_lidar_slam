@@ -261,6 +261,9 @@ const GLOBAL_MAP_VOXEL_SIZE: f32 = 0.025; // m
 const FRAME_COLORED_CLOUD_VOXEL_SIZE: f32 = GLOBAL_MAP_VOXEL_SIZE; // m
 /// フレームごとの色付き点群の保存先（save_dir からの相対パス）。
 const FRAME_COLORED_CLOUD_SUBDIR: &str = "frames";
+// GlobalMap のブロック索引の一辺 [m]（画像キーフレームの視覚点選びで、視野内のブロック
+// だけを調べるのに使う。選ばれる点は変わらず、速さだけが変わる）。
+const GLOBAL_MAP_BLOCK_INDEX_SIZE_M: f32 = 1.0;
 // このセンサー構成では、走行全体で 1 フレームあたり約 1800 個の GlobalMap
 // voxel が増える。入力フレーム数から最終容量を先に確保し、実行途中の巨大な
 // HashMap 再配置（数百 ms のスパイク）を避ける。
@@ -632,6 +635,10 @@ fn main() -> Result<()> {
         ),
         local_voxel_map: LOCALMap::new(local_map_config),
     };
+    // 画像キーフレームの視覚点選びで、GlobalMap 全体ではなく視野内のブロックだけを調べるため。
+    slam_map
+        .global_voxel_map
+        .enable_block_index(GLOBAL_MAP_BLOCK_INDEX_SIZE_M);
     let surface_filter_config = SurfaceFilterConfig {
         neighbor_radius_voxels: SURFACE_NEIGHBOR_RADIUS_VOXELS,
         min_neighbors: SURFACE_MIN_NEIGHBORS,
@@ -1296,6 +1303,7 @@ fn main() -> Result<()> {
                     camera_from_lidar: &camera_from_lidar,
                     frame_points: &deskewed_points,
                     planar_map: &slam_map.global_voxel_map.voxel_map,
+                    planar_blocks: slam_map.global_voxel_map.block_index(),
                 },
             );
         } else {

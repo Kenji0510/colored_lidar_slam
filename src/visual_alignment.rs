@@ -28,7 +28,7 @@ use rayon::prelude::*;
 use crate::camera::{CameraIntrinsics, project_camera_point_subpixel, unproject_pixel_at_depth};
 use crate::eskf::{ERROR_STATE_DIM, Eskf, Matrix15, NavState, Vector15};
 use crate::types::{IMU, VisualAlignmentLog};
-use crate::voxel_map::{SurfaceStatus, VoxelMap};
+use crate::voxel_map::{SurfaceStatus, VoxelBlockIndex, VoxelCell, VoxelMap};
 
 pub const PATCH_SIZE: usize = 9;
 pub const PATCH_RADIUS: i32 = 4;
@@ -281,16 +281,66 @@ fn patch_fits_all_levels(images: &[ImageLevel], pixel0: &Vector2<f64>) -> bool {
         .all(|(index, level)| level.image.patch_fits(&pixel_at_level(pixel0, index)))
 }
 
+/// `roughly_in_view` の余白（画像の幅・高さに対する割合）。
+const ROUGH_VIEW_MARGIN_RATIO: f64 = 0.25;
+
+/// `build_keyframe` が最初に行う、セルの代表点の安い判定の深度の余白 [m]。
+const KEYFRAME_DEPTH_PREFILTER_MARGIN_M: f64 = 0.1;
+
 /// 歪みを無視したピンホール投影で、明らかに画像外の点を安く除外する（余白付き）。
 fn roughly_in_view(pc: &Point3<f64>, camera: &CameraIntrinsics) -> bool {
-    let margin_x = 0.25 * camera.width as f64;
-    let margin_y = 0.25 * camera.height as f64;
+    let margin_x = ROUGH_VIEW_MARGIN_RATIO * camera.width as f64;
+    let margin_y = ROUGH_VIEW_MARGIN_RATIO * camera.height as f64;
     let u = camera.fx * pc.x / pc.z + camera.cx;
     let v = camera.fy * pc.y / pc.z + camera.cy;
     u >= -margin_x
         && u <= camera.width as f64 + margin_x
         && v >= -margin_y
         && v <= camera.height as f64 + margin_y
+}
+
+/// カメラ座標の点が、深度 `min_z..=max_z` にあり `roughly_in_view` を満たすか。
+fn point_may_be_in_view(
+    pc: &Point3<f64>,
+    camera: &CameraIntrinsics,
+    min_z: f64,
+    max_z: f64,
+) -> bool {
+    pc.z >= min_z && pc.z <= max_z && roughly_in_view(pc, camera)
+}
+
+/// 中心 `center`（カメラ座標）・半径 `radius` の球の中に、`point_may_be_in_view` を満たす点が
+/// ありうるか。保守的な判定で、満たす点が 1 つでもあれば必ず true を返す。
+fn sphere_may_be_in_view(
+    center: &Point3<f64>,
+    radius: f64,
+    camera: &CameraIntrinsics,
+    min_z: f64,
+    max_z: f64,
+) -> bool {
+    // NaN はどの比較でも false になり、除外される（点の判定でも NaN は通らない）。
+    if !(center.z + radius >= min_z && center.z - radius <= max_z) {
+        return false;
+    }
+    if min_z <= 0.0 {
+        // 下の半空間への書き換えは z > 0 が前提。カメラより後ろも深度の範囲に入る設定なら、
+        // 視野の判定はせずに残す。
+        return true;
+    }
+    let (width, height) = (camera.width as f64, camera.height as f64);
+    let margin_x = ROUGH_VIEW_MARGIN_RATIO * width;
+    let margin_y = ROUGH_VIEW_MARGIN_RATIO * height;
+    // z > 0 では、roughly_in_view の 4 つの不等式（u, v が余白付きで画像内）は、カメラ中心を
+    // 通る平面の半空間 n·p >= 0 と同じ。例: u = fx·x/z + cx >= -margin_x ⇔ fx·x + (cx + margin_x)·z >= 0。
+    // 球の中心が平面の外側へ半径より離れていれば、球の中のどの点も満たさない。
+    [
+        Vector3::new(camera.fx, 0.0, camera.cx + margin_x),
+        Vector3::new(-camera.fx, 0.0, width + margin_x - camera.cx),
+        Vector3::new(0.0, camera.fy, camera.cy + margin_y),
+        Vector3::new(0.0, -camera.fy, height + margin_y - camera.cy),
+    ]
+    .iter()
+    .all(|normal| normal.dot(&center.coords) >= -radius * normal.norm())
 }
 
 // ---------------------------------------------------------------------------
@@ -306,30 +356,58 @@ struct StructureTensorIntegral {
 }
 
 impl StructureTensorIntegral {
+    /// sums[(y+1)·stride + x+1] = sums[y·stride + x+1] + (行 y の x までの累積和)。
+    ///
+    /// 2 段に分けて並列に計算する。1. 行ごとの累積和（行ごとに独立）、2. 上の行の値を
+    /// 足す縦方向の累積（列ごとに独立）。各要素の足し算の順序は 1 行ずつ逐次に計算した
+    /// 場合と同じなので、値も一致する。
     fn new(image: &GrayImage) -> Self {
         let (w, h) = (image.width, image.height);
         let stride = w + 1;
         let mut sums = vec![[0.0f64; 3]; stride * (h + 1)];
-        for y in 0..h {
-            let mut row = [0.0f64; 3];
-            for x in 0..w {
-                let (gx, gy) = if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
-                    let i = y * w + x;
-                    (
-                        0.5 * (image.pixels[i + 1] - image.pixels[i - 1]) as f64,
-                        0.5 * (image.pixels[i + w] - image.pixels[i - w]) as f64,
-                    )
-                } else {
-                    (0.0, 0.0)
-                };
-                row[0] += gx * gx;
-                row[1] += gx * gy;
-                row[2] += gy * gy;
-                let above = sums[y * stride + x + 1];
-                sums[(y + 1) * stride + x + 1] =
-                    [above[0] + row[0], above[1] + row[1], above[2] + row[2]];
+
+        // 1. 行 y の累積和を sums の y+1 行目に置く。
+        sums[stride..]
+            .par_chunks_mut(stride)
+            .enumerate()
+            .for_each(|(y, out)| {
+                let mut row = [0.0f64; 3];
+                for x in 0..w {
+                    let (gx, gy) = if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
+                        let i = y * w + x;
+                        (
+                            0.5 * (image.pixels[i + 1] - image.pixels[i - 1]) as f64,
+                            0.5 * (image.pixels[i + w] - image.pixels[i - w]) as f64,
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    row[0] += gx * gx;
+                    row[1] += gx * gy;
+                    row[2] += gy * gy;
+                    out[x + 1] = row;
+                }
+            });
+
+        // 2. 列を帯に分け、帯ごとに上の行から順に足していく。
+        let band_width = stride.div_ceil(rayon::current_num_threads().max(1));
+        let mut bands: Vec<Vec<&mut [[f64; 3]]>> = (0..stride.div_ceil(band_width))
+            .map(|_| Vec::with_capacity(h + 1))
+            .collect();
+        for row in sums.chunks_mut(stride) {
+            for (band, piece) in bands.iter_mut().zip(row.chunks_mut(band_width)) {
+                band.push(piece);
             }
         }
+        bands.into_par_iter().for_each(|mut rows| {
+            for y in 1..rows.len() {
+                let (above, current) = rows.split_at_mut(y);
+                for (value, up) in current[0].iter_mut().zip(above[y - 1].iter()) {
+                    *value = [up[0] + value[0], up[1] + value[1], up[2] + value[2]];
+                }
+            }
+        });
+
         Self {
             width: w,
             height: h,
@@ -559,6 +637,191 @@ fn capture_plane_patches(
     patches.try_into().ok()
 }
 
+/// K の視覚点の候補にする GlobalMap。
+#[derive(Clone, Copy)]
+struct PlanarMapView<'a> {
+    cells: &'a VoxelMap,
+    /// あれば、視野に入りうるブロックのセルだけを調べる。ブロックの判定は保守的なので、
+    /// 選ばれる点と統計は全セルを調べた場合と同じになる。
+    blocks: Option<&'a VoxelBlockIndex>,
+}
+
+/// グリッドのマスごとの最良の候補と、判定の集計。
+type CandidateGrid = (Vec<Option<PointCandidate>>, KeyframeSelectionStats);
+
+/// GlobalMap のセルを 1 つずつ K の視覚点の候補として判定し、グリッドのマスごとに最良の点を残す。
+struct CandidateSelector<'a> {
+    config: &'a VisualAlignmentConfig,
+    images: &'a [ImageLevel],
+    camera_from_world: &'a Matrix4<f64>,
+    camera_center: Point3<f64>,
+    depth_buffer: &'a DepthBuffer,
+    tensor: &'a StructureTensorIntegral,
+    cols: usize,
+    rows: usize,
+}
+
+impl CandidateSelector<'_> {
+    fn empty(&self) -> CandidateGrid {
+        (
+            vec![None; self.cols * self.rows],
+            KeyframeSelectionStats::default(),
+        )
+    }
+
+    fn merge(
+        (mut left, left_stats): CandidateGrid,
+        (right, right_stats): CandidateGrid,
+    ) -> CandidateGrid {
+        for (l, r) in left.iter_mut().zip(right) {
+            if let Some(r) = r
+                && l.as_ref().is_none_or(|current| r.is_better_than(current))
+            {
+                *l = Some(r);
+            }
+        }
+        (left, left_stats + right_stats)
+    }
+
+    /// 最初の安い判定（セルの代表点の深度とおおまかな視野）の深度の範囲。
+    fn prefilter_depth_range(&self) -> (f64, f64) {
+        (
+            self.config.min_depth_m - KEYFRAME_DEPTH_PREFILTER_MARGIN_M,
+            self.config.max_depth_m + KEYFRAME_DEPTH_PREFILTER_MARGIN_M,
+        )
+    }
+
+    fn consider(&self, (mut best, mut stats): CandidateGrid, cell: &VoxelCell) -> CandidateGrid {
+        if let Some((index, candidate)) = self.evaluate(cell, &mut stats)
+            && best[index]
+                .as_ref()
+                .is_none_or(|current| candidate.is_better_than(current))
+        {
+            best[index] = Some(candidate);
+        }
+        (best, stats)
+    }
+
+    /// セルを判定する。視野・深度・角度・画像端の条件を満たしたセルを `stats` に数え、
+    /// 遮蔽されておらず Shi-Tomasi スコアも足りていれば（グリッドのマス, 候補）を返す。
+    fn evaluate(
+        &self,
+        cell: &VoxelCell,
+        stats: &mut KeyframeSelectionStats,
+    ) -> Option<(usize, PointCandidate)> {
+        let config = self.config;
+        let level0 = &self.images[0];
+        if cell.surface_status != SurfaceStatus::Planar {
+            return None;
+        }
+        let plane = cell.surface_plane?;
+        let mean = cell.mean.cast::<f64>();
+        // まずセルの代表点で、深度と視野を安く判定する（大半のセルはここで落ちる）。
+        // 平面への射影で動くのは数 cm なので、余白を少し取っておく。
+        let (min_z, max_z) = self.prefilter_depth_range();
+        if !point_may_be_in_view(
+            &self.camera_from_world.transform_point(&mean),
+            &level0.camera,
+            min_z,
+            max_z,
+        ) {
+            return None;
+        }
+        let raw_normal = plane.normal.cast::<f64>();
+        let norm = raw_normal.norm();
+        if !(norm.is_finite() && norm > 1e-9) {
+            return None;
+        }
+        let mut normal = raw_normal / norm;
+        let offset = plane.d as f64 / norm;
+        // セルの点を平面上へ射影する（深度をより正確にするため）。
+        let world_point = mean - normal * (normal.dot(&mean.coords) + offset);
+        let to_camera = self.camera_center - world_point;
+        let distance = to_camera.norm();
+        if distance.is_nan() || distance <= 0.0 {
+            return None;
+        }
+        if normal.dot(&to_camera) < 0.0 {
+            normal = -normal;
+        }
+        if normal.dot(&to_camera) < config.min_view_cosine * distance {
+            return None;
+        }
+        let camera_point = self.camera_from_world.transform_point(&world_point);
+        if camera_point.z < config.min_depth_m
+            || camera_point.z > config.max_depth_m
+            || !roughly_in_view(&camera_point, &level0.camera)
+        {
+            return None;
+        }
+        let (pixel, _) = project_camera_point_subpixel(&camera_point, &level0.camera)?;
+        if !patch_fits_all_levels(self.images, &pixel) {
+            return None;
+        }
+        stats.candidates += 1;
+        if self
+            .depth_buffer
+            .is_occluded(&pixel, camera_point.z, config)
+        {
+            stats.occluded += 1;
+            return None;
+        }
+        let score = self.tensor.score_at(&pixel).unwrap_or(0.0);
+        if score < config.min_shi_tomasi_score {
+            stats.low_score += 1;
+            return None;
+        }
+        let index = (pixel.y as usize / config.grid_size_px) * self.cols
+            + pixel.x as usize / config.grid_size_px;
+        Some((
+            index,
+            PointCandidate {
+                world_point,
+                normal,
+                camera_point,
+                score,
+            },
+        ))
+    }
+
+    /// 全セルを調べる。
+    fn select_all(&self, cells: &VoxelMap) -> CandidateGrid {
+        cells
+            .par_iter()
+            .fold(|| self.empty(), |grid, (_, cell)| self.consider(grid, cell))
+            .reduce(|| self.empty(), Self::merge)
+    }
+
+    /// 視野に入りうるブロックのセルだけを調べる。結果は `select_all` と同じ。
+    fn select_in_view_blocks(&self, cells: &VoxelMap, index: &VoxelBlockIndex) -> CandidateGrid {
+        // ブロック内の点を含む球の半径を、カメラ座標での長さに直す（剛体変換なら 1 倍）。
+        let linear: Matrix3<f64> = self.camera_from_world.fixed_view::<3, 3>(0, 0).into_owned();
+        let radius = index.block_bounding_radius_m() * linear.singular_values().max();
+        let (min_z, max_z) = self.prefilter_depth_range();
+        let camera = &self.images[0].camera;
+        index
+            .blocks()
+            .par_iter()
+            .filter(|block| {
+                let center = self
+                    .camera_from_world
+                    .transform_point(&index.block_center(block));
+                sphere_may_be_in_view(&center, radius, camera, min_z, max_z)
+            })
+            .fold(
+                || self.empty(),
+                |grid, block| {
+                    block
+                        .voxels
+                        .iter()
+                        .filter_map(|key| cells.get(key))
+                        .fold(grid, |grid, cell| self.consider(grid, cell))
+                },
+            )
+            .reduce(|| self.empty(), Self::merge)
+    }
+}
+
 /// 位置合わせ済みの現在フレームから K を作る。
 ///
 /// 1. 視野内（深度 min..max）の GlobalMap の Planar セルの点を K の画像に投影する
@@ -572,7 +835,7 @@ fn build_keyframe(
     camera_from_world: Matrix4<f64>,
     frame_index: u64,
     image_time: f64,
-    planar_map: &VoxelMap,
+    planar_map: PlanarMapView<'_>,
     depth_buffer: &DepthBuffer,
 ) -> Option<(Keyframe, KeyframeSelectionStats)> {
     let world_from_camera = camera_from_world.try_inverse()?;
@@ -580,104 +843,20 @@ fn build_keyframe(
     let camera_rotation: Matrix3<f64> = camera_from_world.fixed_view::<3, 3>(0, 0).into_owned();
     let level0 = &images[0];
     let tensor = StructureTensorIntegral::new(&level0.image);
-    let cols = level0.image.width.div_ceil(config.grid_size_px);
-    let rows = level0.image.height.div_ceil(config.grid_size_px);
-
-    let empty = || {
-        (
-            vec![None::<PointCandidate>; cols * rows],
-            KeyframeSelectionStats::default(),
-        )
+    let selector = CandidateSelector {
+        config,
+        images: &images,
+        camera_from_world: &camera_from_world,
+        camera_center,
+        depth_buffer,
+        tensor: &tensor,
+        cols: level0.image.width.div_ceil(config.grid_size_px),
+        rows: level0.image.height.div_ceil(config.grid_size_px),
     };
-    let (best_per_cell, stats) = planar_map
-        .par_iter()
-        .fold(empty, |(mut best, mut stats), (_, cell)| {
-            if cell.surface_status != SurfaceStatus::Planar {
-                return (best, stats);
-            }
-            let Some(plane) = cell.surface_plane else {
-                return (best, stats);
-            };
-            let mean = cell.mean.cast::<f64>();
-            // まずセルの代表点で、深度と視野を安く判定する（大半のセルはここで落ちる）。
-            // 平面への射影で動くのは数 cm なので、余白を少し取っておく。
-            let mean_camera = camera_from_world.transform_point(&mean);
-            if !(mean_camera.z >= config.min_depth_m - 0.1
-                && mean_camera.z <= config.max_depth_m + 0.1
-                && roughly_in_view(&mean_camera, &level0.camera))
-            {
-                return (best, stats);
-            }
-            let raw_normal = plane.normal.cast::<f64>();
-            let norm = raw_normal.norm();
-            if !(norm.is_finite() && norm > 1e-9) {
-                return (best, stats);
-            }
-            let mut normal = raw_normal / norm;
-            let offset = plane.d as f64 / norm;
-            // セルの点を平面上へ射影する（深度をより正確にするため）。
-            let world_point = mean - normal * (normal.dot(&mean.coords) + offset);
-            let to_camera = camera_center - world_point;
-            let distance = to_camera.norm();
-            if distance.is_nan() || distance <= 0.0 {
-                return (best, stats);
-            }
-            if normal.dot(&to_camera) < 0.0 {
-                normal = -normal;
-            }
-            if normal.dot(&to_camera) < config.min_view_cosine * distance {
-                return (best, stats);
-            }
-            let camera_point = camera_from_world.transform_point(&world_point);
-            if camera_point.z < config.min_depth_m
-                || camera_point.z > config.max_depth_m
-                || !roughly_in_view(&camera_point, &level0.camera)
-            {
-                return (best, stats);
-            }
-            let Some((pixel, _)) = project_camera_point_subpixel(&camera_point, &level0.camera)
-            else {
-                return (best, stats);
-            };
-            if !patch_fits_all_levels(&images, &pixel) {
-                return (best, stats);
-            }
-            stats.candidates += 1;
-            if depth_buffer.is_occluded(&pixel, camera_point.z, config) {
-                stats.occluded += 1;
-                return (best, stats);
-            }
-            let score = tensor.score_at(&pixel).unwrap_or(0.0);
-            if score < config.min_shi_tomasi_score {
-                stats.low_score += 1;
-                return (best, stats);
-            }
-            let candidate = PointCandidate {
-                world_point,
-                normal,
-                camera_point,
-                score,
-            };
-            let index = (pixel.y as usize / config.grid_size_px) * cols
-                + pixel.x as usize / config.grid_size_px;
-            if best[index]
-                .as_ref()
-                .is_none_or(|current| candidate.is_better_than(current))
-            {
-                best[index] = Some(candidate);
-            }
-            (best, stats)
-        })
-        .reduce(empty, |(mut left, left_stats), (right, right_stats)| {
-            for (l, r) in left.iter_mut().zip(right) {
-                if let Some(r) = r
-                    && l.as_ref().is_none_or(|current| r.is_better_than(current))
-                {
-                    *l = Some(r);
-                }
-            }
-            (left, left_stats + right_stats)
-        });
+    let (best_per_cell, stats) = match planar_map.blocks {
+        Some(index) => selector.select_in_view_blocks(planar_map.cells, index),
+        None => selector.select_all(planar_map.cells),
+    };
 
     let mut selected: Vec<PointCandidate> = best_per_cell.into_iter().flatten().collect();
     selected.sort_by(|a, b| {
@@ -1181,6 +1360,9 @@ pub struct VisualFrame<'a> {
     pub frame_points: &'a [Point3<f32>],
     /// 視覚点の候補にする GlobalMap（Planar セルだけを使う）。
     pub planar_map: &'a VoxelMap,
+    /// `planar_map` のブロック索引。あればキーフレームを作るときに視野内のブロックだけを
+    /// 調べる（選ばれる点は同じで、マップ全体を走査しない分だけ速い）。
+    pub planar_blocks: Option<&'a VoxelBlockIndex>,
 }
 
 #[derive(Default)]
@@ -1366,7 +1548,10 @@ impl VisualAligner {
                         camera_from_world,
                         frame.frame_index,
                         frame.image_time,
-                        frame.planar_map,
+                        PlanarMapView {
+                            cells: frame.planar_map,
+                            blocks: frame.planar_blocks,
+                        },
                         &depth_buffer,
                     ) {
                         Some((keyframe, stats)) => {
@@ -1617,6 +1802,14 @@ mod tests {
         map
     }
 
+    /// ブロック索引を使わず、全セルを調べる。
+    fn full_scan(map: &VoxelMap) -> PlanarMapView<'_> {
+        PlanarMapView {
+            cells: map,
+            blocks: None,
+        }
+    }
+
     fn config() -> VisualAlignmentConfig {
         VisualAlignmentConfig {
             grid_size_px: 24,
@@ -1664,12 +1857,165 @@ mod tests {
                 camera_from_lidar: &Matrix4::identity(),
                 frame_points: points,
                 planar_map: map,
+                planar_blocks: None,
             },
         )
     }
 
     fn pose_of(state: &NavState) -> Matrix4<f64> {
         state.lidar_pose(&Vector3::zeros())
+    }
+
+    #[test]
+    fn sphere_view_test_never_drops_a_point_that_passes_the_point_test() {
+        let camera = camera();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut uniform = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (min_z, max_z) = (0.4, 40.1);
+        let mut kept_spheres = 0;
+        for _ in 0..20_000 {
+            let center = Point3::new(
+                (uniform() - 0.5) * 120.0,
+                (uniform() - 0.5) * 120.0,
+                (uniform() - 0.5) * 100.0,
+            );
+            let radius = 0.05 + uniform() * 2.0;
+            let sphere = sphere_may_be_in_view(&center, radius, &camera, min_z, max_z);
+            kept_spheres += usize::from(sphere);
+            for _ in 0..16 {
+                // 球の中の点（表面付近も含める）。
+                let direction = Vector3::new(uniform() - 0.5, uniform() - 0.5, uniform() - 0.5);
+                if direction.norm() < 1e-9 {
+                    continue;
+                }
+                let point = center + direction.normalize() * radius * uniform().sqrt();
+                if point_may_be_in_view(&point, &camera, min_z, max_z) {
+                    assert!(
+                        sphere,
+                        "sphere {center:?} r={radius} dropped point {point:?}"
+                    );
+                }
+            }
+        }
+        // 判定が実際に絞り込んでいること（全部 true なら意味がない）。
+        assert!(
+            kept_spheres > 0 && kept_spheres < 20_000,
+            "kept {kept_spheres}"
+        );
+    }
+
+    #[test]
+    fn parallel_structure_tensor_integral_matches_sequential_bit_for_bit() {
+        let (w, h) = (157, 91);
+        let image = GrayImage {
+            width: w,
+            height: h,
+            pixels: (0..h)
+                .flat_map(|y| (0..w).map(move |x| texture(x as f64 / 9.0, y as f64 / 7.0) as f32))
+                .collect(),
+        };
+        // 以前の逐次実装。
+        let stride = w + 1;
+        let mut expected = vec![[0.0f64; 3]; stride * (h + 1)];
+        for y in 0..h {
+            let mut row = [0.0f64; 3];
+            for x in 0..w {
+                let (gx, gy) = if x > 0 && x + 1 < w && y > 0 && y + 1 < h {
+                    let i = y * w + x;
+                    (
+                        0.5 * (image.pixels[i + 1] - image.pixels[i - 1]) as f64,
+                        0.5 * (image.pixels[i + w] - image.pixels[i - w]) as f64,
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                row[0] += gx * gx;
+                row[1] += gx * gy;
+                row[2] += gy * gy;
+                let above = expected[y * stride + x + 1];
+                expected[(y + 1) * stride + x + 1] =
+                    [above[0] + row[0], above[1] + row[1], above[2] + row[2]];
+            }
+        }
+        let actual = StructureTensorIntegral::new(&image);
+        assert_eq!(actual.sums.len(), expected.len());
+        for (a, e) in actual.sums.iter().zip(&expected) {
+            for k in 0..3 {
+                assert_eq!(a[k].to_bits(), e[k].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn keyframe_selection_with_block_index_matches_full_scan() {
+        let camera = camera();
+        let spacing = 0.1;
+        // 正面の平面（視野の外まで広い）と、カメラの後ろの平面。
+        let mut map = planar_map(8.0, 25.0, 6.0, spacing);
+        map.extend(planar_map(-5.0, 6.0, 6.0, spacing));
+        let index = VoxelBlockIndex::from_map(&map, spacing as f32, 4);
+        let cfg = config();
+
+        // 少し回して平行移動した姿勢（ブロックの一部だけが視野に入る）。
+        let world_from_camera = Matrix4::new_translation(&Vector3::new(1.3, -0.4, 0.2))
+            * UnitQuaternion::from_euler_angles(0.05, 0.35, -0.1).to_homogeneous();
+        let camera_from_world = world_from_camera.try_inverse().unwrap();
+        let images = || pyramid(&render_plane(&camera, world_from_camera, 0), &camera);
+        let depth_buffer = DepthBuffer::build(
+            &[],
+            &camera_from_world,
+            &camera,
+            cfg.depth_buffer_cell_px,
+            cfg.min_depth_m,
+        );
+        let build = |blocks: Option<&VoxelBlockIndex>| {
+            build_keyframe(
+                &cfg,
+                images(),
+                camera_from_world,
+                0,
+                0.0,
+                PlanarMapView {
+                    cells: &map,
+                    blocks,
+                },
+                &depth_buffer,
+            )
+            .unwrap()
+        };
+        let (full, full_stats) = build(None);
+        let (indexed, indexed_stats) = build(Some(&index));
+
+        assert!(full_stats.candidates > 0 && !full.points.is_empty());
+        assert_eq!(full_stats.candidates, indexed_stats.candidates);
+        assert_eq!(full_stats.occluded, indexed_stats.occluded);
+        assert_eq!(full_stats.low_score, indexed_stats.low_score);
+        assert_eq!(full.points.len(), indexed.points.len());
+        for (a, b) in full.points.iter().zip(&indexed.points) {
+            assert_eq!(a.world_point, b.world_point);
+            assert_eq!(a.normal, b.normal);
+            assert_eq!(a.shi_tomasi_score.to_bits(), b.shi_tomasi_score.to_bits());
+        }
+
+        // 索引で実際にブロックが絞り込まれていること。
+        let radius = index.block_bounding_radius_m();
+        let in_view = index
+            .blocks()
+            .iter()
+            .filter(|block| {
+                let center = camera_from_world.transform_point(&index.block_center(block));
+                sphere_may_be_in_view(&center, radius, &camera, 0.4, 40.1)
+            })
+            .count();
+        assert!(
+            in_view > 0 && in_view < index.blocks().len() / 2,
+            "{in_view}"
+        );
     }
 
     #[test]
@@ -1865,8 +2211,16 @@ mod tests {
             cfg.depth_buffer_cell_px,
             cfg.min_depth_m,
         );
-        let (hidden, stats) =
-            build_keyframe(&cfg, images(), Matrix4::identity(), 0, 0.0, &map, &wall).unwrap();
+        let (hidden, stats) = build_keyframe(
+            &cfg,
+            images(),
+            Matrix4::identity(),
+            0,
+            0.0,
+            full_scan(&map),
+            &wall,
+        )
+        .unwrap();
         assert!(hidden.points.is_empty());
         assert!(stats.occluded > 0 && stats.occluded == stats.candidates);
 
@@ -1878,8 +2232,16 @@ mod tests {
             cfg.depth_buffer_cell_px,
             cfg.min_depth_m,
         );
-        let (visible, stats) =
-            build_keyframe(&cfg, images(), Matrix4::identity(), 0, 0.0, &map, &open).unwrap();
+        let (visible, stats) = build_keyframe(
+            &cfg,
+            images(),
+            Matrix4::identity(),
+            0,
+            0.0,
+            full_scan(&map),
+            &open,
+        )
+        .unwrap();
         assert_eq!(stats.occluded, 0);
         assert!(visible.points.len() >= cfg.min_keyframe_points);
     }
@@ -2378,6 +2740,7 @@ mod tests {
                 camera_from_lidar: &Matrix4::identity(),
                 frame_points: &points,
                 planar_map: &map,
+                planar_blocks: None,
             },
         );
         assert_eq!(invalid.status, "invalid_image_time_or_dimensions");

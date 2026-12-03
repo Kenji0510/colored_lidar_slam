@@ -204,6 +204,100 @@ enum WorldPointUpdateDecision {
 /// fast deterministic hasher is preferable to HashMap's HashDoS-resistant one.
 pub type VoxelMap = FxHashMap<VoxelKey, VoxelCell>;
 
+/// ボクセルを、一辺 `block_voxels` 個の立方体ブロックごとにまとめた索引。
+///
+/// 視野の中だけを調べればよい処理（画像キーフレームの視覚点選び）が、マップ全体
+/// （数百万セル）を走査せずに、視野に入りうるブロックのセルだけを引けるようにする。
+/// `LOCALMap` の索引は、ボクセルの追加・削除のたびに `LOCALMap` が更新する。
+#[derive(Debug, Clone)]
+pub struct VoxelBlockIndex {
+    voxel_size: f32,
+    block_voxels: i32,
+    /// ブロックのキー → `blocks` の添字。
+    lookup: FxHashMap<VoxelKey, usize>,
+    blocks: Vec<VoxelBlock>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoxelBlock {
+    /// ブロックの格子座標（ボクセルの格子座標を `block_voxels` で割って切り捨てたもの）。
+    pub key: VoxelKey,
+    /// このブロックに入るボクセルのキー。
+    pub voxels: Vec<VoxelKey>,
+}
+
+impl VoxelBlockIndex {
+    pub fn new(voxel_size: f32, block_voxels: i32) -> Self {
+        assert!(voxel_size.is_finite() && voxel_size > 0.0);
+        assert!(block_voxels > 0);
+        Self {
+            voxel_size,
+            block_voxels,
+            lookup: FxHashMap::default(),
+            blocks: Vec::new(),
+        }
+    }
+
+    /// `map` の全ボクセルから作る。`voxel_size` は `map` のキーを作ったときのボクセルサイズ。
+    pub fn from_map(map: &VoxelMap, voxel_size: f32, block_voxels: i32) -> Self {
+        let mut index = Self::new(voxel_size, block_voxels);
+        for key in map.keys() {
+            index.insert(*key);
+        }
+        index
+    }
+
+    /// まだ登録していないボクセルを登録する。
+    fn insert(&mut self, voxel: VoxelKey) {
+        let block_key = VoxelKey {
+            ix: voxel.ix.div_euclid(self.block_voxels),
+            iy: voxel.iy.div_euclid(self.block_voxels),
+            iz: voxel.iz.div_euclid(self.block_voxels),
+        };
+        let index = *self.lookup.entry(block_key).or_insert_with(|| {
+            self.blocks.push(VoxelBlock {
+                key: block_key,
+                voxels: Vec::new(),
+            });
+            self.blocks.len() - 1
+        });
+        self.blocks[index].voxels.push(voxel);
+    }
+
+    pub fn blocks(&self) -> &[VoxelBlock] {
+        &self.blocks
+    }
+
+    pub fn voxel_size(&self) -> f32 {
+        self.voxel_size
+    }
+
+    pub fn block_voxels(&self) -> i32 {
+        self.block_voxels
+    }
+
+    fn block_size_m(&self) -> f64 {
+        self.voxel_size as f64 * self.block_voxels as f64
+    }
+
+    /// ブロックの中心（ワールド座標）。
+    pub fn block_center(&self, block: &VoxelBlock) -> Point3<f64> {
+        let size = self.block_size_m();
+        Point3::new(
+            (block.key.ix as f64 + 0.5) * size,
+            (block.key.iy as f64 + 0.5) * size,
+            (block.key.iz as f64 + 0.5) * size,
+        )
+    }
+
+    /// ブロック中心から、ブロック内のボクセルに入る点（セルの平均位置）までの距離の上限 [m]。
+    /// 点はキーのボクセルの中にある（`voxel_key` で振り分けた点の平均）が、f32 の丸めで
+    /// 境界をわずかに越えうるので、1 ボクセル分の余裕を足す。
+    pub fn block_bounding_radius_m(&self) -> f64 {
+        0.5 * 3f64.sqrt() * self.block_size_m() + self.voxel_size as f64
+    }
+}
+
 pub struct LOCALMap {
     pub voxel_map: VoxelMap,
     pub frame_index: VecDeque<FrameEntry>,
@@ -213,6 +307,8 @@ pub struct LOCALMap {
     frame_voxel_scratch: FxHashMap<VoxelKey, (Vector3<f32>, usize)>,
     surface_filter_config: Option<SurfaceFilterConfig>,
     surface_evaluation_epoch: u64,
+    /// `enable_block_index` で有効にしたときだけ持つ。ボクセルの追加・削除に合わせて更新する。
+    block_index: Option<VoxelBlockIndex>,
 }
 
 impl LOCALMap {
@@ -241,7 +337,25 @@ impl LOCALMap {
             frame_voxel_scratch: FxHashMap::default(),
             surface_filter_config: None,
             surface_evaluation_epoch: 0,
+            block_index: None,
         }
+    }
+
+    /// 一辺約 `block_size_m` のブロック索引を作り、以後のボクセル追加・削除に合わせて更新する。
+    pub fn enable_block_index(&mut self, block_size_m: f32) {
+        assert!(block_size_m.is_finite() && block_size_m > 0.0);
+        let voxel_size = self.config.index_voxel_size;
+        let block_voxels = ((block_size_m / voxel_size).round() as i32).max(1);
+        self.block_index = Some(VoxelBlockIndex::from_map(
+            &self.voxel_map,
+            voxel_size,
+            block_voxels,
+        ));
+    }
+
+    /// `enable_block_index` で有効にしたブロック索引。
+    pub fn block_index(&self) -> Option<&VoxelBlockIndex> {
+        self.block_index.as_ref()
     }
 
     // 同一フレーム内の点をボクセルごとに平均し、
@@ -315,6 +429,9 @@ impl LOCALMap {
             match self.voxel_map.entry(key) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(VoxelCell::from_key(&key, voxel_size, frame_mean, frame_id));
+                    if let Some(index) = self.block_index.as_mut() {
+                        index.insert(key);
+                    }
                 }
 
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -350,8 +467,22 @@ impl LOCALMap {
         let pose_f32 = global_pose.cast::<f32>();
         let origin = Point3::from(Vector3::<f32>::from(pose_f32.fixed_view::<3, 1>(0, 3)));
         let max_dist_sq = self.config.max_distance * self.config.max_distance;
+        let len_before = self.voxel_map.len();
         self.voxel_map
             .retain(|_, cell| (cell.mean.coords - origin.coords).norm_squared() <= max_dist_sq);
+        // 削除があったときは索引を作り直す（LocalMap 用。GlobalMap はボクセルを削除しない）。
+        if self.voxel_map.len() != len_before
+            && let Some((voxel_size, block_voxels)) = self
+                .block_index
+                .as_ref()
+                .map(|index| (index.voxel_size(), index.block_voxels()))
+        {
+            self.block_index = Some(VoxelBlockIndex::from_map(
+                &self.voxel_map,
+                voxel_size,
+                block_voxels,
+            ));
+        }
     }
 
     /// ICP で位置合わせ済みの source 点群をワールドマップに追加する。
@@ -1934,6 +2065,62 @@ mod tests {
             project_accepted_points: true,
             pending_max_age_frames: 2,
         }
+    }
+
+    /// 索引の全ブロックのボクセルを集め、マップのキーと 1 対 1 に対応するか確認する。
+    fn assert_index_matches_map(map: &LOCALMap) {
+        let index = map.block_index().expect("block index must be enabled");
+        let mut indexed: Vec<VoxelKey> = index
+            .blocks()
+            .iter()
+            .flat_map(|block| block.voxels.iter().copied())
+            .collect();
+        let mut keys: Vec<VoxelKey> = map.voxel_map.keys().copied().collect();
+        let order = |key: &VoxelKey| (key.ix, key.iy, key.iz);
+        indexed.sort_by_key(order);
+        keys.sort_by_key(order);
+        assert_eq!(indexed, keys);
+
+        // 各セルの平均位置は、そのブロックの中心から半径以内にある。
+        let radius = index.block_bounding_radius_m();
+        for block in index.blocks() {
+            let center = index.block_center(block);
+            for key in &block.voxels {
+                let mean = map.voxel_map[key].mean.cast::<f64>();
+                assert!(
+                    (mean - center).norm() <= radius,
+                    "{key:?} lies outside its block"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn block_index_tracks_world_map_insertions_and_local_map_removals() {
+        let mut map = LOCALMap::new(LocalMapConfig {
+            max_distance: 3.0,
+            ..map_config()
+        });
+        // 有効にする前からあるボクセルも索引に入る。
+        map.update_world_map(&[Point3::new(-7.3, 2.1, 0.4)], &Matrix4::identity());
+        map.enable_block_index(0.5);
+        assert_eq!(map.block_index().unwrap().block_voxels(), 10);
+
+        let points: Vec<Point3<f32>> = (0..400)
+            .map(|i| {
+                let t = i as f32 * 0.037;
+                Point3::new(8.0 * t.sin(), -5.0 + 0.9 * t, 2.0 * (1.7 * t).cos())
+            })
+            .collect();
+        map.update_world_map_filtered(&points, &Matrix4::identity(), &world_update_filter_config());
+        map.update_world_map(&points[..50], &Matrix4::identity());
+        assert_index_matches_map(&map);
+
+        // LocalMap の距離による削除のあとは作り直される。
+        let before = map.voxel_map.len();
+        map.update_with_new_frame(&points[..10], &Matrix4::identity());
+        assert!(map.voxel_map.len() < before);
+        assert_index_matches_map(&map);
     }
 
     fn insert_test_cell(map: &mut LOCALMap, key: VoxelKey, point: Point3<f32>) {
