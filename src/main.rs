@@ -43,9 +43,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DATASET_DIR: &str = "/mnt/nas/share/avia/11222026/01";
+const DATASET_DIR: &str = "/mnt/nas/share/avia/11282026/06";
 // const DATASET_DIR: &str = "/mnt/nas/share/airy96/06212026/park05";
-const SAVE_ROOT_DIR: &str = "data/output/11222026";
+const SAVE_ROOT_DIR: &str = "data/output/11282026";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LidarModel {
@@ -610,7 +610,7 @@ fn main() -> Result<()> {
         Vector3::new(0.01, 0.0, 0.035), // カメラ位置 [m]
         -1.0,                           // roll [deg]（未確定）
         1.0,                          // pitch [deg] 0.18
-        1.0,                          // yaw [deg]
+        0.85,                          // yaw [deg]
     );
     // GlobalMap の各セルは、スコア（距離 × 角度 × 露光 × 鮮鋭さ）が最も高い 1 回の観測の色を持つ。
     // 暗すぎる・ブレすぎる・白飛びの多い画像のフレームでは色を付けない。
