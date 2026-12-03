@@ -43,15 +43,16 @@ fn main() -> Result<()> {
 
 type TimingAccessor = fn(&FrameTiming) -> f64;
 
-const TIMING_STAGES: [(&str, TimingAccessor); 14] = [
+const TIMING_STAGES: [(&str, TimingAccessor); 15] = [
     ("load PCD", |t| t.load_pcd_ms),
+    ("load image", |t| t.load_image_ms),
     ("timestamps", |t| t.timestamps_ms),
     ("IMU predict", |t| t.imu_predict_ms),
     ("rotation traj.", |t| t.rotation_trajectory_ms),
     ("deskew", |t| t.deskew_ms),
     ("downsample", |t| t.downsample_ms),
-    ("build maps", |t| t.build_source_maps_ms),
     ("ICP", |t| t.icp_ms),
+    ("visual align.", |t| t.visual_alignment_ms),
     ("pose update", |t| t.pose_update_ms),
     ("global filter", |t| t.global_filter_ms),
     ("global update", |t| t.global_map_update_ms),
@@ -67,13 +68,14 @@ const ICP_TIMING_STAGES: [(&str, TimingAccessor); 4] = [
     ("other", |t| t.icp_other_ms),
 ];
 
-const COLORING_TIMING_STAGES: [(&str, TimingAccessor); 6] = [
+const COLORING_TIMING_STAGES: [(&str, TimingAccessor); 7] = [
     ("image select", |t| t.coloring_image_select_ms),
-    ("image load", |t| t.coloring_image_load_ms),
     ("image pose", |t| t.coloring_image_pose_ms),
     ("projection", |t| t.coloring_projection_ms),
     ("colorize", |t| t.coloring_colorize_ms),
     ("global RGB", |t| t.coloring_global_rgb_ms),
+    ("frame cloud", |t| t.coloring_frame_cloud_ms),
+    ("dense map", |t| t.coloring_dense_map_ms),
 ];
 
 fn plot_processing_times(logs: &[FrameLog], out_dir: &str) -> Result<()> {
@@ -124,11 +126,11 @@ fn plot_processing_times(logs: &[FrameLog], out_dir: &str) -> Result<()> {
         .draw()?;
     totals_chart
         .draw_series(LineSeries::new(processing, BLUE.stroke_width(2)))?
-        .label("processing (without PCD I/O)")
+        .label("processing (without file I/O)")
         .legend(|(x, y)| PathElement::new([(x, y), (x + 25, y)], BLUE.stroke_width(2)));
     totals_chart
         .draw_series(LineSeries::new(with_io, RED.stroke_width(1)))?
-        .label("total (with PCD I/O)")
+        .label("total (with file I/O)")
         .legend(|(x, y)| PathElement::new([(x, y), (x + 25, y)], RED.stroke_width(1)));
     totals_chart
         .configure_series_labels()

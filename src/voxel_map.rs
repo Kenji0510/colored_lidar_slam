@@ -488,7 +488,7 @@ impl LOCALMap {
             }
         }
 
-        log::debug!("GlobalMap color updates: {} voxels", updated_color_voxels,);
+        log::trace!("GlobalMap color updates: {updated_color_voxels} voxels");
         stats.color_updates = updated_color_voxels;
         self.frame_index.push_back(frame_entry);
 
@@ -585,7 +585,9 @@ impl LOCALMap {
         delay_frames: u64,
         filter_config: &SurfaceFilterConfig,
     ) -> SurfaceClassificationStats {
-        let profile_enabled = log::log_enabled!(log::Level::Info);
+        // 計測自体のコスト（Instant::now の呼び出し）が処理時間に混ざるので、プロファイルは
+        // trace レベルのときだけ取る。
+        let profile_enabled = log::log_enabled!(log::Level::Trace);
         let total_start = profile_enabled.then(Instant::now);
         let Some(current_frame_id) = self.next_frame_id.checked_sub(1) else {
             return SurfaceClassificationStats::default();
@@ -636,7 +638,7 @@ impl LOCALMap {
                 .saturating_sub(queue_drain_wall)
                 .saturating_sub(config_epoch_wall)
                 .saturating_sub(affected_classification_wall);
-            log::info!(
+            log::trace!(
                 "Delayed surface realtime frame={current_frame_id}: \
                  classify_delayed_surface_voxels wall_ms total={:.3}, queue_drain={:.3}, \
                  config_epoch={:.3}, classify_affected={:.3}, other={:.3} | \
@@ -826,7 +828,7 @@ impl LOCALMap {
                 .saturating_sub(timings.evaluation_reduce_wall)
                 .saturating_sub(timings.result_apply_wall);
 
-            log::info!(
+            log::trace!(
                 "Delayed surface realtime frame={current_frame_id}: \
                  classify_surface_voxels_affected_by wall_ms total={:.3}, \
                  candidate_generation={:.3}, maturity_partition={:.3}, \
@@ -846,7 +848,7 @@ impl LOCALMap {
                 stats.immature_fast_path,
                 stats.evaluated,
             );
-            log::info!(
+            log::trace!(
                 "Delayed surface realtime frame={current_frame_id}: classify_surface_voxels \
                  wall_ms total={:.3}, parallel_evaluation={:.3}, timing_reduce={:.3}, \
                  result_apply={:.3}, other={:.3} | evaluate_surface_voxel worker_estimate_ms \
@@ -874,7 +876,7 @@ impl LOCALMap {
                 timings.timing_sample_scale,
                 effective_parallelism,
             );
-            log::debug!(
+            log::trace!(
                 "Delayed surface RANSAC: calls={}, draws={} (avg={:.2}/{}), \
                  adaptive_stops={} ({:.1}%), iterations_saved={}, pruned={}, \
                  point_tests={}, point_tests_skipped={} ({:.1}%)",

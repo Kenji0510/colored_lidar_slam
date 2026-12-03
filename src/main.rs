@@ -43,7 +43,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DATASET_DIR: &str = "/mnt/nas/share/avia/11282026/06";
+const DATASET_DIR: &str = "/mnt/nas/share/avia/11222026/01";
 // const DATASET_DIR: &str = "/mnt/nas/share/airy96/06212026/park05";
 const SAVE_ROOT_DIR: &str = "data/output/11282026";
 
@@ -477,8 +477,59 @@ fn count_imu_samples_in_time_range(imu_data: &[IMU], start_time: f64, end_time: 
     end_idx.saturating_sub(start_idx)
 }
 
+/// ログの初期化。既定レベルは info（`RUST_LOG=debug` でフレームごとの詳細、
+/// `RUST_LOG=trace` で ICP の反復ごとの値や GlobalMap 平面判定のプロファイルも出る）。
+/// 各行の先頭は「起動からの経過時間 [s] とレベル」。このクレート以外のログだけ target を付ける。
+fn init_logger() {
+    use std::io::Write;
+
+    let start = Instant::now();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .format(move |buf, record| {
+            let style = buf.default_level_style(record.level());
+            let elapsed_s = start.elapsed().as_secs_f64();
+            let target = record.target();
+            let own_crate = target
+                .split("::")
+                .next()
+                .is_some_and(|root| root == env!("CARGO_CRATE_NAME"));
+            if own_crate {
+                writeln!(
+                    buf,
+                    "[{elapsed_s:>9.3}s {style}{:<5}{style:#}] {}",
+                    record.level(),
+                    record.args()
+                )
+            } else {
+                writeln!(
+                    buf,
+                    "[{elapsed_s:>9.3}s {style}{:<5}{style:#} {target}] {}",
+                    record.level(),
+                    record.args()
+                )
+            }
+        })
+        .init();
+}
+
+/// 単調時計（`Instant::now`）1 回の読み出しにかかる時間 [ns]。
+///
+/// 仮想マシンで TSC が使えず acpi_pm などの遅いクロックソースになっていると、1 回が数 µs
+/// かかる。その場合、数十 µs 以下の区間の計測値は計測自体のコストが大半を占める。
+fn measure_clock_read_cost_ns() -> f64 {
+    const READS: u32 = 1_000;
+    let start = Instant::now();
+    for _ in 0..READS {
+        std::hint::black_box(Instant::now());
+    }
+    start.elapsed().as_secs_f64() * 1e9 / f64::from(READS)
+}
+
+/// これを超えると、短い区間の計測値に計測コストが目立って混ざる [ns]。
+const SLOW_CLOCK_READ_WARN_NS: f64 = 1_000.0;
+
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug")).init();
+    init_logger();
 
     let RunOptions {
         lidar_model,
@@ -506,15 +557,23 @@ fn main() -> Result<()> {
         save_dir,
     );
 
+    let clock_read_cost_ns = measure_clock_read_cost_ns();
+    if clock_read_cost_ns > SLOW_CLOCK_READ_WARN_NS {
+        log::warn!(
+            "Clock read is slow ({:.2} us per Instant::now, see \
+             /sys/devices/system/clocksource/clocksource0/current_clocksource); \
+             timings below ~0.1 ms are dominated by measurement overhead",
+            clock_read_cost_ns / 1000.0,
+        );
+    } else {
+        log::debug!("Clock read cost: {clock_read_cost_ns:.0} ns per Instant::now");
+    }
+
     // <--- Loading each data --->
     let pcd_dir = format!("{load_dir}/pcd");
     let pcd_files = load_pcd_files(&pcd_dir)?;
 
-    log::debug!(
-        "Found {} PCD files in directory: {}",
-        pcd_files.len(),
-        pcd_dir
-    );
+    log::info!("Found {} PCD files in {}", pcd_files.len(), pcd_dir);
 
     let imu_dir = format!("{load_dir}/imu");
     let imu_file = format!("{}/imu_data.json", imu_dir);
@@ -629,17 +688,17 @@ fn main() -> Result<()> {
         DENSE_COLOR_SKIP_BLURRY_FRAMES,
     );
 
-    //
+    let frame_count = pcd_files.len();
+    let run_start = Instant::now();
     for (i, pcd_path) in pcd_files.iter().enumerate() {
+        log::debug!("Frame {i}: start {}", pcd_path.display());
+        // フレーム全体の時間はここから測る。処理時間（processing_total）は、ここから
+        // ファイル I/O（PCD・画像の読み込み）を引いた値にする。
         let frame_start = Instant::now();
-        log::info!("Processing frame {}: {}", i, pcd_path.to_string_lossy());
 
         let load_pcd_start = Instant::now();
         let source_pcd = load_pcd_xyzit(&pcd_path.to_string_lossy())?;
         let load_pcd_time = load_pcd_start.elapsed();
-        // Main per-frame processing excludes file I/O. The full elapsed time is
-        // measured separately from frame_start and reported alongside it.
-        let frame_processing_start = Instant::now();
 
         let timestamp_start = Instant::now();
         let current_frame_start_time = source_pcd
@@ -666,45 +725,44 @@ fn main() -> Result<()> {
         );
         let coloring_image_select_time = coloring_image_select_start.elapsed();
 
-        if let Some(image) = selected_image {
-            let image_path = std::path::Path::new(&image_meta_dir).join(&image.file_name);
-
-            let time_diff_ms = (image.timestamp_sec - current_frame_mid_time) * 1000.0;
-
-            log::info!(
-                "Frame {i}: image={} lidar_mid={:.9} image_time={:.9} delta={:+.3} ms",
-                image_path.display(),
-                current_frame_mid_time,
-                image.timestamp_sec,
-                time_diff_ms,
-            );
-        } else {
-            log::warn!(
-                "Frame {i}: no matching image near lidar_mid={:.9}",
-                current_frame_mid_time,
-            );
-        }
-
-        let coloring_image_load_start = Instant::now();
-        let selected_rgb_image: Option<image::RgbImage> = if let Some(metadata) = selected_image {
-            let image_path = std::path::Path::new(&image_meta_dir).join(&metadata.file_name);
-
-            let rgb_image = load_rgb_image(&image_path)?;
-
-            log::info!(
-                "Frame {i}: loaded RGB image {}x{} \
-             (metadata {}x{})",
-                rgb_image.width(),
-                rgb_image.height(),
-                metadata.width,
-                metadata.height,
-            );
-
-            Some(rgb_image)
-        } else {
-            None
+        let load_image_start = Instant::now();
+        let selected_rgb_image: Option<image::RgbImage> = match selected_image {
+            Some(metadata) => Some(load_rgb_image(
+                &std::path::Path::new(&image_meta_dir).join(&metadata.file_name),
+            )?),
+            None => None,
         };
-        let coloring_image_load_time = coloring_image_load_start.elapsed();
+        let load_image_time = load_image_start.elapsed();
+
+        match (selected_image, selected_rgb_image.as_ref()) {
+            (Some(metadata), Some(rgb_image)) => {
+                log::debug!(
+                    "Frame {i} [image] {} lidar_mid={:.6} image_time={:.6} delta={:+.3} ms \
+                     size={}x{}",
+                    metadata.file_name,
+                    current_frame_mid_time,
+                    metadata.timestamp_sec,
+                    (metadata.timestamp_sec - current_frame_mid_time) * 1000.0,
+                    rgb_image.width(),
+                    rgb_image.height(),
+                );
+                if (rgb_image.width(), rgb_image.height()) != (metadata.width, metadata.height) {
+                    log::warn!(
+                        "Frame {i}: image {} is {}x{} but its metadata says {}x{}",
+                        metadata.file_name,
+                        rgb_image.width(),
+                        rgb_image.height(),
+                        metadata.width,
+                        metadata.height,
+                    );
+                }
+            }
+            _ => log::debug!(
+                "Frame {i} [image] no image within {:.0} ms of lidar_mid={:.6}",
+                max_image_time_diff_sec * 1000.0,
+                current_frame_mid_time,
+            ),
+        }
 
         let imu_sample_count = count_imu_samples_in_time_range(
             &imu_data,
@@ -724,6 +782,8 @@ fn main() -> Result<()> {
             prev_frame_start_time = current_frame_start_time;
         }
 
+        // 最初のフレームだけ ESKF の初期化（静止区間の推定）もここに含める。
+        let predict_pose_start = Instant::now();
         let filter = eskf.get_or_insert_with(|| {
             let filter = initialize_eskf(
                 &imu_data,
@@ -739,7 +799,6 @@ fn main() -> Result<()> {
         // <--- Predict pose by IMU (ESKF propagation) --->
         // 名目状態（バイアスを引いて積分）と共分散 P を前フレーム開始 → 今フレーム開始へ進め、
         // その結果を LiDAR 反復更新の事前分布として固定する。
-        let predict_pose_start = Instant::now();
         let imu_steps =
             filter.propagate(&imu_data, prev_frame_start_time, current_frame_start_time);
         let predicted_state = filter.state;
@@ -751,10 +810,6 @@ fn main() -> Result<()> {
             );
         }
         let predict_pose_time = predict_pose_start.elapsed();
-        log::debug!(
-            "Frame {i}: ESKF propagated {imu_steps} IMU steps over {:.3} ms",
-            (current_frame_start_time - prev_frame_start_time) * 1000.0,
-        );
         // <--- Predict pose by IMU (ESKF propagation) --->
 
         // <--- Build rotation trajectory --->
@@ -794,17 +849,20 @@ fn main() -> Result<()> {
         let downsampled_source_points_for_local = local_source.points;
         let downsampled_source_points_for_global = global_source.points;
         log::debug!(
-            "Frame {i}: Downsampled {} points → {} points in {:.2?}",
+            "Frame {i} [input] points={} deskewed={} -> local={} global={} | \
+             imu samples={imu_sample_count} propagated={imu_steps} steps over {:.1} ms",
+            source_pcd.len(),
             deskewed_points.len(),
             downsampled_source_points_for_local.len(),
-            voxel_end
+            downsampled_source_points_for_global.len(),
+            (current_frame_start_time - prev_frame_start_time) * 1000.0,
         );
         // --- Downsample deskewed points ---
 
-        // The source voxel maps were populated while emitting the centroids.
+        // The source voxel maps were populated while emitting the centroids
+        // (included in the downsample time).
         let source_voxel_map = local_source.voxel_map;
         let source_voxel_map_for_global = global_source.voxel_map;
-        let build_map_end = Duration::ZERO;
 
         // --- ICP (Point to Plane) ---
         // IMU 予測姿勢を初期値として (R, t) を取り出す
@@ -835,13 +893,17 @@ fn main() -> Result<()> {
         let mut icp_correspondence_search_time = Duration::ZERO;
         let mut icp_linear_system_time = Duration::ZERO;
         let mut icp_solver_time = Duration::ZERO;
+        // ログ用: 実行した反復数と、反復を終えた理由（判定には使わない）。
+        let mut icp_iterations = 0usize;
+        let mut icp_stop_reason = "max_iterations";
 
         let loop_start = Instant::now();
 
         if local_map_was_empty {
-            log::debug!("Frame {i}: local map empty, skipping ICP");
+            icp_stop_reason = "empty_local_map";
         } else if let Some(update) = lidar_update.as_mut() {
-            for _iter in 0..ICP_ITERATIONS {
+            for iter in 0..ICP_ITERATIONS {
+                icp_iterations = iter + 1;
                 // 対応点をピックアップ
                 // - source はローカル座標、target (local_voxel_map) はワールド座標
                 // - 現在の (R,t) 推定値で source をワールド変換してから近傍探索
@@ -887,8 +949,8 @@ fn main() -> Result<()> {
                 };
                 let pickup_end = pickup_start.elapsed();
                 icp_correspondence_search_time += pickup_end;
-                log::debug!(
-                    "ICP iter {_iter}{}: Picked up {} correspondences ({:.1}%) in {:.2?}",
+                log::trace!(
+                    "Frame {i} ICP iter {iter}{}: {} correspondences ({:.1}%) in {:.3} ms",
                     if recovery_iteration {
                         " [vertical recovery]"
                     } else {
@@ -896,7 +958,7 @@ fn main() -> Result<()> {
                     },
                     correspondences.len(),
                     correspondence_ratio * 100.0,
-                    pickup_end
+                    duration_ms(pickup_end),
                 );
 
                 // A coarse Z estimate only needs a stable planar subset. The
@@ -908,7 +970,7 @@ fn main() -> Result<()> {
                 };
                 if correspondences.len() < required_correspondences {
                     log::warn!(
-                        "ICP iter {_iter}: insufficient correspondences: {} < {}",
+                        "Frame {i}: ICP iter {iter}: insufficient correspondences: {} < {}",
                         correspondences.len(),
                         required_correspondences,
                     );
@@ -916,10 +978,12 @@ fn main() -> Result<()> {
                         vertical_recovery_attempted = true;
                         use_vertical_recovery_correspondences = true;
                         log::warn!(
-                            "ICP iter {_iter}: retrying with world-Z-only recovery matching"
+                            "Frame {i}: ICP iter {iter}: retrying with world-Z-only recovery \
+                             matching"
                         );
                         continue;
                     }
+                    icp_stop_reason = "insufficient_correspondences";
                     break;
                 }
 
@@ -943,15 +1007,17 @@ fn main() -> Result<()> {
                 let solve_end = solve_start.elapsed();
                 icp_solver_time += solve_end;
                 let Some(solve_result) = solve_result else {
-                    log::warn!("ICP iter {_iter}: observable solve failed");
+                    log::warn!("Frame {i}: ICP iter {iter}: observable solve failed");
+                    icp_stop_reason = "solve_failed";
                     break;
                 };
                 if solve_result.observable_rank < ICP_MIN_OBSERVABLE_RANK {
                     log::warn!(
-                        "ICP iter {_iter}: degenerate geometry (observable rank {} < {})",
+                        "Frame {i}: ICP iter {iter}: degenerate geometry (observable rank {} < {})",
                         solve_result.observable_rank,
                         ICP_MIN_OBSERVABLE_RANK,
                     );
+                    icp_stop_reason = "degenerate";
                     break;
                 }
 
@@ -972,7 +1038,8 @@ fn main() -> Result<()> {
                     let step = update.solve_step(&iter_state, &system);
                     icp_solver_time += eskf_solve_start.elapsed();
                     let Some(dx) = step else {
-                        log::warn!("ICP iter {_iter}: ESKF iterated update solve failed");
+                        log::warn!("Frame {i}: ICP iter {iter}: ESKF iterated update solve failed");
+                        icp_stop_reason = "eskf_solve_failed";
                         break;
                     };
                     iter_state.boxplus(&dx)
@@ -993,10 +1060,11 @@ fn main() -> Result<()> {
                     || total_rotation_correction_deg > ICP_MAX_ROTATION_CORRECTION_DEG
                 {
                     log::warn!(
-                        "ICP iter {_iter}: correction exceeds prediction gate: \
+                        "Frame {i}: ICP iter {iter}: correction exceeds prediction gate: \
                          translation={total_translation_correction_m:.4} m, \
                          rotation={total_rotation_correction_deg:.3} deg",
                     );
+                    icp_stop_reason = "correction_gate";
                     break;
                 }
 
@@ -1013,13 +1081,14 @@ fn main() -> Result<()> {
                     || candidate_total_cost > current_total_cost * (1.0 + 1e-5) + 1e-8
                 {
                     log::warn!(
-                        "ICP iter {_iter}: total cost did not improve ({:.6} -> {:.6}; \
-                         robust {:.6} -> {:.6})",
+                        "Frame {i}: ICP iter {iter}: total cost did not improve \
+                         ({:.6} -> {:.6}; robust {:.6} -> {:.6})",
                         current_total_cost,
                         candidate_total_cost,
                         system.cost,
                         candidate_cost,
                     );
+                    icp_stop_reason = "cost_not_improved";
                     break;
                 }
 
@@ -1033,15 +1102,10 @@ fn main() -> Result<()> {
                     use_vertical_recovery_correspondences = false;
                     previous_rmse = None;
                     log::warn!(
-                        "ICP iter {_iter}: applied coarse world-Z recovery dz={applied_dz:.4} m; \
-                         returning to normal matching for validation",
+                        "Frame {i}: ICP iter {iter}: applied coarse world-Z recovery \
+                         dz={applied_dz:.4} m; returning to normal matching for validation",
                     );
                 }
-                log::debug!(
-                    "ICP iter {_iter}: point-to-plane system={:.2?}, solve={:.2?}",
-                    system_end,
-                    solve_end,
-                );
 
                 // RMSE を計算して収束チェック
                 let rmse = compute_rmse(&correspondences, &r_mat, &t_vec);
@@ -1050,9 +1114,10 @@ fn main() -> Result<()> {
                 final_correspondence_ratio = correspondence_ratio;
                 final_observable_rank = solve_result.observable_rank;
                 final_eigenvalue_ratio = Some(solve_result.min_observable_eigenvalue_ratio);
-                log::debug!(
-                    "ICP iter {_iter}: used={}, robust_cost={:.6}->{:.6}, rmse={:.6}, \
-                     rank={}, min_eigen_ratio={:.3e}, delta_t={:.4} m, delta_r={:.3} deg",
+                log::trace!(
+                    "Frame {i} ICP iter {iter}: used={}, robust_cost={:.6}->{:.6}, rmse={:.6}, \
+                     rank={}, min_eigen_ratio={:.3e}, delta_t={:.4} m, delta_r={:.3} deg, \
+                     system={:.3} ms, solve={:.3} ms",
                     system.used_count,
                     system.cost,
                     candidate_cost,
@@ -1061,6 +1126,8 @@ fn main() -> Result<()> {
                     solve_result.min_observable_eigenvalue_ratio,
                     delta_translation_m,
                     delta_rotation_deg,
+                    duration_ms(system_end),
+                    duration_ms(solve_end),
                 );
 
                 let rmse_converged = previous_rmse
@@ -1073,10 +1140,7 @@ fn main() -> Result<()> {
                     && delta_translation_m < ICP_TRANSLATION_DELTA_THRESHOLD_M
                     && delta_rotation_deg < ICP_ROTATION_DELTA_THRESHOLD_DEG
                 {
-                    log::debug!(
-                        "ICP converged at iter {_iter}: delta_t={delta_translation_m:.3e} m, \
-                         delta_r={delta_rotation_deg:.3e} deg",
-                    );
+                    icp_stop_reason = "converged";
                     break;
                 }
             }
@@ -1143,6 +1207,7 @@ fn main() -> Result<()> {
                         final_rmse,
                     );
                     icp_ok = false;
+                    icp_stop_reason = "final_quality";
                 }
 
                 if icp_ok {
@@ -1159,6 +1224,7 @@ fn main() -> Result<()> {
                                 "Frame {i}: ESKF posterior covariance is not positive definite"
                             );
                             icp_ok = false;
+                            icp_stop_reason = "posterior_covariance";
                         }
                     }
                 }
@@ -1166,18 +1232,25 @@ fn main() -> Result<()> {
 
             if !icp_ok {
                 // ESKF は更新せず、予測状態と膨らんだ共分散のまま次フレームへ進む。
-                log::warn!("Frame {i}: ICP failed, using IMU prediction");
+                log::warn!(
+                    "Frame {i}: ICP rejected ({icp_stop_reason}); using IMU prediction, \
+                     map update skipped"
+                );
                 r_mat = pred_r;
                 t_vec = pred_t;
             }
         } else {
-            log::warn!("Frame {i}: ESKF update unavailable, using IMU prediction");
+            icp_stop_reason = "eskf_unavailable";
+            log::warn!(
+                "Frame {i}: ESKF update unavailable; using IMU prediction, map update skipped"
+            );
         }
         let loop_end = loop_start.elapsed();
         log::debug!(
-            "Frame {i}: ICP loop finished in {:.2?}, final RMSE={:?}",
-            loop_end,
-            final_rmse,
+            "Frame {i} [icp] stop={icp_stop_reason} iterations={icp_iterations} \
+             z_recovery={vertical_recovery_pose} corr={final_correspondence_count} \
+             (min {min_correspondences}) rank={final_observable_rank} min_eigen_ratio={}",
+            final_eigenvalue_ratio.map_or_else(|| "-".to_string(), |ratio| format!("{ratio:.3e}")),
         );
         // --- ICP (Point to Plane) ---
 
@@ -1229,33 +1302,25 @@ fn main() -> Result<()> {
             visual_alignment_log.status = "no_image".into();
         }
         let visual_alignment_time = visual_alignment_start.elapsed();
-        log::info!(
-            "Frame {i}: visual status={} applied={} patches={} (visible={} occluded={}) \
-             rmse={:?}->{:?} delta_t={:.4} m delta_r={:.4} deg | keyframe={:?} age={} \
-             points={} visible_ratio={:?} failures={} event={} new_points={} time={:.3} ms",
+        log::debug!(
+            "Frame {i} [visual] status={} patches={} (visible={} occluded={}) \
+             rmse={}->{} | keyframe={} age={} points={} visible_ratio={} failures={} \
+             event={} new_points={}",
             visual_alignment_log.status,
-            visual_alignment_log.update_applied,
             visual_alignment_log.matched_patches,
             visual_alignment_log.visible_patches,
             visual_alignment_log.occluded_patches,
-            visual_alignment_log.initial_rmse,
-            visual_alignment_log.final_rmse,
-            visual_alignment_log.translation_correction_m,
-            visual_alignment_log.rotation_correction_deg,
-            visual_alignment_log.keyframe_frame_index,
+            format_optional(visual_alignment_log.initial_rmse, 3),
+            format_optional(visual_alignment_log.final_rmse, 3),
+            visual_alignment_log
+                .keyframe_frame_index
+                .map_or_else(|| "-".to_string(), |index| index.to_string()),
             visual_alignment_log.keyframe_age_frames,
             visual_alignment_log.keyframe_points,
-            visual_alignment_log.visible_ratio,
+            format_optional(visual_alignment_log.visible_ratio, 3),
             visual_alignment_log.consecutive_failures,
             visual_alignment_log.keyframe_event,
             visual_alignment_log.new_keyframe_points,
-            duration_ms(visual_alignment_time),
-        );
-        // 画像位置合わせと LiDAR 点群位置合わせ (ICP) の RMSE を横並びで表示する。
-        log::info!(
-            "Frame {i}: RMSE | {} | {}",
-            format_visual_rmse(&visual_alignment_log),
-            format_lidar_rmse(icp_ok, final_rmse),
         );
         // Keep geometric filtering and map insertion at the SAME final pose.
         let final_lidar_pose = filter.lidar_pose().cast::<f32>();
@@ -1280,10 +1345,14 @@ fn main() -> Result<()> {
         let new_pos = new_global_pose.fixed_view::<3, 1>(0, 3).into_owned();
         let new_velocity = filter.state.vel;
         let covariance_summary = filter.covariance_summary();
+
+        current_frame_info.current_global_pose = new_global_pose;
+        current_frame_info.current_velocity = new_velocity;
+        let pose_state_update_time = pose_update_start.elapsed();
         log::debug!(
-            "Frame {i}: ESKF update={}, v=[{:.3}, {:.3}, {:.3}] m/s, \
-             bg=[{:.5}, {:.5}, {:.5}] rad/s, ba=[{:.4}, {:.4}, {:.4}] m/s^2, \
-             pos_std=[{:.4}, {:.4}, {:.4}] m, prior_cost={:?}",
+            "Frame {i} [eskf] lidar_update={} v=[{:.3}, {:.3}, {:.3}] m/s \
+             bg=[{:.5}, {:.5}, {:.5}] rad/s ba=[{:.4}, {:.4}, {:.4}] m/s^2 \
+             pos_std=[{:.4}, {:.4}, {:.4}] m prior_cost={}",
             eskf_update_applied,
             new_velocity.x,
             new_velocity.y,
@@ -1297,12 +1366,8 @@ fn main() -> Result<()> {
             covariance_summary.position_m[0],
             covariance_summary.position_m[1],
             covariance_summary.position_m[2],
-            eskf_prior_cost,
+            format_optional(eskf_prior_cost, 3),
         );
-
-        current_frame_info.current_global_pose = new_global_pose;
-        current_frame_info.current_velocity = new_velocity;
-        let pose_state_update_time = pose_update_start.elapsed();
 
         // --- Colorize the registered frame ---
         let coloring_image_pose_start = Instant::now();
@@ -1324,16 +1389,6 @@ fn main() -> Result<()> {
                     let image_state =
                         filter.predict_nominal(&imu_data, current_frame_start_time, image_time);
                     let pose = filter.lidar_pose_of(&image_state);
-
-                    log::info!(
-                        "Frame {i}: image pose dt={:.3} ms, \
-                 position=[{:.3}, {:.3}, {:.3}]",
-                        (image_time - current_frame_start_time) * 1000.0,
-                        pose[(0, 3)],
-                        pose[(1, 3)],
-                        pose[(2, 3)],
-                    );
-
                     Some((image_state, pose))
                 }
             } else {
@@ -1363,10 +1418,10 @@ fn main() -> Result<()> {
                     .map(|lidar_from_world| camera_from_lidar * lidar_from_world)
             });
 
-        if let Some(transform) = &camera_from_world_at_image {
-            log::debug!("Frame {i}: camera_from_world_at_image=\n{}", transform,);
-        }
         let coloring_image_pose_time = coloring_image_pose_start.elapsed();
+        if let Some(transform) = &camera_from_world_at_image {
+            log::trace!("Frame {i}: camera_from_world_at_image=\n{}", transform);
+        }
 
         let coloring_projection_start = Instant::now();
         let projected_pixels = if let (Some(rgb_image), Some(camera_from_world)) = (
@@ -1389,15 +1444,6 @@ fn main() -> Result<()> {
                     project_camera_point(&camera_point, &intrinsics)
                 })
                 .collect();
-
-            log::info!(
-                "Frame {i}: projection candidates={}/{} image={}x{}",
-                pixels.iter().flatten().count(),
-                pixels.len(),
-                intrinsics.width,
-                intrinsics.height,
-            );
-
             Some(pixels)
         } else {
             None
@@ -1411,19 +1457,33 @@ fn main() -> Result<()> {
             selected_rgb_image.as_ref(),
             projected_pixels.as_deref(),
         )?;
-
-        let colored_count = colored_world_points
-            .iter()
-            .filter(|point| point.rgb.is_some())
-            .count();
-
-        log::info!(
-            "Frame {i}: colored={} uncolored={} total={}",
-            colored_count,
-            colored_world_points.len() - colored_count,
-            colored_world_points.len(),
-        );
         let coloring_colorize_time = coloring_colorize_start.elapsed();
+
+        if log::log_enabled!(log::Level::Debug) {
+            let image_pose_text = match (selected_image, lidar_pose_at_image_time.as_ref()) {
+                (Some(metadata), Some(pose)) => format!(
+                    "image_pose dt={:.1} ms pos=[{:.3}, {:.3}, {:.3}]",
+                    (metadata.timestamp_sec - current_frame_start_time) * 1000.0,
+                    pose[(0, 3)],
+                    pose[(1, 3)],
+                    pose[(2, 3)],
+                ),
+                _ => "image_pose -".to_string(),
+            };
+            let projected_count = projected_pixels
+                .as_ref()
+                .map_or(0, |pixels| pixels.iter().flatten().count());
+            let colored_count = colored_world_points
+                .iter()
+                .filter(|point| point.rgb.is_some())
+                .count();
+            log::debug!(
+                "Frame {i} [project] {image_pose_text} | projected={projected_count}/{} \
+                 colored={colored_count}/{}",
+                deskewed_points.len(),
+                colored_world_points.len(),
+            );
+        }
         // --- Colorize the registered frame ---
         // --- Update current frame info ---
 
@@ -1452,7 +1512,6 @@ fn main() -> Result<()> {
             Vec<Point3<f32>>,
             Vec<Option<Vector3<f32>>>,
         ) = if !map_update_allowed {
-            log::warn!("Frame {i}: map update skipped because ICP quality is insufficient");
             (Vec::new(), Vec::new())
         } else if local_map_was_empty {
             (
@@ -1472,11 +1531,6 @@ fn main() -> Result<()> {
                 Some(GLOBAL_MIN_PLANARITY),
                 &r_mat,
                 &t_vec,
-            );
-            log::debug!(
-                "Frame {i}: {} / {} source points passed plane filter for global map",
-                valid.len(),
-                source_voxel_map_for_global.len(),
             );
             valid
                 .into_iter()
@@ -1549,34 +1603,7 @@ fn main() -> Result<()> {
             Default::default()
         };
         let global_map_update_time = global_map_update_start.elapsed();
-        log::debug!(
-            "Frame {i}: GlobalMap update input={}, provisional={}, projected={}, \
-             pending={}, pending_voxels={}, non_finite={}",
-            global_update_stats.input_points,
-            global_update_stats.inserted_provisional,
-            global_update_stats.projected_to_mature_plane,
-            global_update_stats.held_pending,
-            global_update_stats.pending_voxels,
-            global_update_stats.rejected_non_finite,
-        );
         coloring_log.color_updates = global_update_stats.color_updates;
-        log::info!(
-            "Frame {i}: coloring status={} exposure_ratio={} (samples={}) median_blur={} px \
-             |w|={} deg/s saturated={} | candidates={} observations={} \
-             (rejected: saturated={} oblique={} blurry={}) color_updates={}",
-            coloring_log.status,
-            format_optional(coloring_log.exposure_ratio, 3),
-            coloring_log.exposure_samples,
-            format_optional(coloring_log.median_blur_px, 2),
-            format_optional(coloring_log.angular_speed_deg_s, 1),
-            format_optional(coloring_log.saturated_ratio, 3),
-            coloring_log.candidates,
-            coloring_log.observations,
-            coloring_log.rejected_saturated,
-            coloring_log.rejected_oblique,
-            coloring_log.rejected_blurry,
-            coloring_log.color_updates,
-        );
 
         let delayed_surface_start = Instant::now();
         let delayed_surface_stats = slam_map.global_voxel_map.classify_delayed_surface_voxels(
@@ -1584,17 +1611,6 @@ fn main() -> Result<()> {
             &surface_filter_config,
         );
         let delayed_surface_time = delayed_surface_start.elapsed();
-        if delayed_surface_stats.evaluated > 0 {
-            log::debug!(
-                "Frame {i}: delayed surface classification evaluated={}, planar={}, \
-                 non_planar={}, unknown={} in {:.2?}",
-                delayed_surface_stats.evaluated,
-                delayed_surface_stats.planar,
-                delayed_surface_stats.non_planar,
-                delayed_surface_stats.unknown,
-                delayed_surface_time,
-            );
-        }
         // --- Filter valid source points, then update the WorldMap ---
 
         // --- Update the LocalMap with the new frame's points ---
@@ -1608,122 +1624,17 @@ fn main() -> Result<()> {
         let local_map_update_time = local_map_update_start.elapsed();
         // --- Update the LocalMap with the new frame's points ---
 
-        prev_frame_start_time = current_frame_start_time;
-
-        let frame_processing_time = frame_processing_start.elapsed();
-        let frame_total_with_file_io = frame_start.elapsed();
-        let measured_icp_detail =
-            icp_correspondence_search_time + icp_linear_system_time + icp_solver_time;
-        let icp_other_time = loop_end.saturating_sub(measured_icp_detail);
-        let coloring_time = coloring_image_select_time
-            + coloring_image_load_time
-            + coloring_image_pose_time
-            + coloring_projection_time
-            + coloring_colorize_time
-            + coloring_global_rgb_time;
-        let timing = FrameTiming {
-            load_pcd_ms: duration_ms(load_pcd_time),
-            timestamps_ms: duration_ms(timestamp_time),
-            imu_predict_ms: duration_ms(predict_pose_time),
-            rotation_trajectory_ms: duration_ms(rotation_trajectory_time),
-            deskew_ms: duration_ms(deskew_time),
-            downsample_ms: duration_ms(voxel_end),
-            build_source_maps_ms: duration_ms(build_map_end),
-            icp_ms: duration_ms(loop_end),
-            visual_alignment_ms: duration_ms(visual_alignment_time),
-            pose_update_ms: duration_ms(pose_update_time),
-            global_filter_ms: duration_ms(global_filter_time),
-            global_map_update_ms: duration_ms(global_map_update_time),
-            delayed_surface_ms: duration_ms(delayed_surface_time),
-            local_map_update_ms: duration_ms(local_map_update_time),
-            coloring_ms: duration_ms(coloring_time),
-            processing_total_ms: duration_ms(frame_processing_time),
-            total_with_file_io_ms: duration_ms(frame_total_with_file_io),
-            icp_correspondence_search_ms: duration_ms(icp_correspondence_search_time),
-            icp_linear_system_ms: duration_ms(icp_linear_system_time),
-            icp_solver_ms: duration_ms(icp_solver_time),
-            icp_other_ms: duration_ms(icp_other_time),
-            coloring_image_select_ms: duration_ms(coloring_image_select_time),
-            coloring_image_load_ms: duration_ms(coloring_image_load_time),
-            coloring_image_pose_ms: duration_ms(coloring_image_pose_time),
-            coloring_projection_ms: duration_ms(coloring_projection_time),
-            coloring_colorize_ms: duration_ms(coloring_colorize_time),
-            coloring_global_rgb_ms: duration_ms(coloring_global_rgb_time),
-        };
-        log::debug!(
-            "Frame {i} timings [ms]: load_pcd={:.3} ms, timestamps={:.3} ms, \
-             imu_predict={:.3} ms, rotation_trajectory={:.3} ms, deskew={:.3} ms, \
-             downsample={:.3} ms, build_source_maps={:.3} ms, icp={:.3} ms, \
-             pose_update={:.3} ms, global_filter={:.3} ms, global_map_update={:.3} ms, \
-             delayed_surface={:.3} ms, local_map_update={:.3} ms, coloring={:.3} ms, \
-             total={:.3} ms (with_file_io={:.3} ms)",
-            duration_ms(load_pcd_time),
-            duration_ms(timestamp_time),
-            duration_ms(predict_pose_time),
-            duration_ms(rotation_trajectory_time),
-            duration_ms(deskew_time),
-            duration_ms(voxel_end),
-            duration_ms(build_map_end),
-            duration_ms(loop_end),
-            duration_ms(pose_update_time),
-            duration_ms(global_filter_time),
-            duration_ms(global_map_update_time),
-            duration_ms(delayed_surface_time),
-            duration_ms(local_map_update_time),
-            duration_ms(coloring_time),
-            duration_ms(frame_processing_time),
-            duration_ms(frame_total_with_file_io),
-        );
-        log::debug!(
-            "Frame {i} coloring breakdown [ms]: image_select={:.3} ms, image_load={:.3} ms, \
-             image_pose={:.3} ms, projection={:.3} ms, colorize={:.3} ms, \
-             global_rgb={:.3} ms, total={:.3} ms",
-            timing.coloring_image_select_ms,
-            timing.coloring_image_load_ms,
-            timing.coloring_image_pose_ms,
-            timing.coloring_projection_ms,
-            timing.coloring_colorize_ms,
-            timing.coloring_global_rgb_ms,
-            timing.coloring_ms,
-        );
-        log::debug!(
-            "Frame {i} ICP breakdown [ms]: correspondence_search={:.3}, \
-             linear_system={:.3}, solver={:.3}, other={:.3}, total={:.3}",
-            timing.icp_correspondence_search_ms,
-            timing.icp_linear_system_ms,
-            timing.icp_solver_ms,
-            timing.icp_other_ms,
-            timing.icp_ms,
-        );
-        // --- Save the voxelized colored frame cloud (same file name as the input PCD) ---
+        // --- Voxelize the colored frame cloud (saving is disabled; the size is recorded) ---
         // 点はこのフレームの最終姿勢で変換したワールド座標。色のない点は含めない。
-        let pcd_file_name = pcd_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| format!("cloud_{i}.pcd"));
+        let coloring_frame_cloud_start = Instant::now();
         let frame_colored_cloud =
             voxel_downsample_colored_points(&colored_world_points, FRAME_COLORED_CLOUD_VOXEL_SIZE);
-        let colored_cloud_file = if frame_colored_cloud.is_empty() {
-            log::info!("Frame {i}: colored frame cloud not saved (no colored points)");
-            None
-        } else {
-            // フレームごとの色付き点群の保存は無効化中。
-            // let relative_path = format!("{FRAME_COLORED_CLOUD_SUBDIR}/{pcd_file_name}");
-            // let path = format!("{save_dir}/{relative_path}");
-            // save_pcd_xyzrgb(&frame_colored_cloud, &path)?;
-            // log::debug!(
-            //     "Frame {i}: saved colored frame cloud {} → {} voxels → {}",
-            //     colored_count,
-            //     frame_colored_cloud.len(),
-            //     path,
-            // );
-            // Some(relative_path)
-            None
-        };
+        let coloring_frame_cloud_time = coloring_frame_cloud_start.elapsed();
 
         // --- 最終の色付き点群の候補として貯める（使う点は最後に区画ごとに選ぶ） ---
         // LiDAR の位置合わせが採用され、画像の質の判定（暗すぎ・白飛び・ブレすぎ）を通った
         // フレームだけを使う。白飛びした画素の点は入れない。
+        let coloring_dense_map_start = Instant::now();
         let dense_frame_ok = map_update_allowed
             && match coloring_log.status.as_str() {
                 "colored" | "no_candidates" => true,
@@ -1748,10 +1659,114 @@ fn main() -> Result<()> {
             }
             _ => 0,
         };
+        let coloring_dense_map_time = coloring_dense_map_start.elapsed();
         coloring_log.dense_points_stored = dense_points_stored;
+
+        prev_frame_start_time = current_frame_start_time;
+
+        // フレームの処理はここまで。以降は結果とログの記録だけ。
+        let frame_total_with_file_io = frame_start.elapsed();
+        let frame_processing_time =
+            frame_total_with_file_io.saturating_sub(load_pcd_time + load_image_time);
+        let measured_icp_detail =
+            icp_correspondence_search_time + icp_linear_system_time + icp_solver_time;
+        let icp_other_time = loop_end.saturating_sub(measured_icp_detail);
+        let coloring_time = coloring_image_select_time
+            + coloring_image_pose_time
+            + coloring_projection_time
+            + coloring_colorize_time
+            + coloring_global_rgb_time
+            + coloring_frame_cloud_time
+            + coloring_dense_map_time;
+        let timing = FrameTiming {
+            load_pcd_ms: duration_ms(load_pcd_time),
+            load_image_ms: duration_ms(load_image_time),
+            timestamps_ms: duration_ms(timestamp_time),
+            imu_predict_ms: duration_ms(predict_pose_time),
+            rotation_trajectory_ms: duration_ms(rotation_trajectory_time),
+            deskew_ms: duration_ms(deskew_time),
+            downsample_ms: duration_ms(voxel_end),
+            icp_ms: duration_ms(loop_end),
+            visual_alignment_ms: duration_ms(visual_alignment_time),
+            pose_update_ms: duration_ms(pose_update_time),
+            global_filter_ms: duration_ms(global_filter_time),
+            global_map_update_ms: duration_ms(global_map_update_time),
+            delayed_surface_ms: duration_ms(delayed_surface_time),
+            local_map_update_ms: duration_ms(local_map_update_time),
+            coloring_ms: duration_ms(coloring_time),
+            processing_total_ms: duration_ms(frame_processing_time),
+            total_with_file_io_ms: duration_ms(frame_total_with_file_io),
+            icp_correspondence_search_ms: duration_ms(icp_correspondence_search_time),
+            icp_linear_system_ms: duration_ms(icp_linear_system_time),
+            icp_solver_ms: duration_ms(icp_solver_time),
+            icp_other_ms: duration_ms(icp_other_time),
+            coloring_image_select_ms: duration_ms(coloring_image_select_time),
+            coloring_image_pose_ms: duration_ms(coloring_image_pose_time),
+            coloring_projection_ms: duration_ms(coloring_projection_time),
+            coloring_colorize_ms: duration_ms(coloring_colorize_time),
+            coloring_global_rgb_ms: duration_ms(coloring_global_rgb_time),
+            coloring_frame_cloud_ms: duration_ms(coloring_frame_cloud_time),
+            coloring_dense_map_ms: duration_ms(coloring_dense_map_time),
+        };
+
         log::debug!(
-            "Frame {i}: dense color map ok={dense_frame_ok} stored={dense_points_stored}"
+            "Frame {i} [map] plane_filter={}/{} | global input={} provisional={} \
+             projected={} pending={} pending_voxels={} non_finite={} | surface evaluated={} \
+             planar={} non_planar={} unknown={}",
+            global_source_points.len(),
+            source_voxel_map_for_global.len(),
+            global_update_stats.input_points,
+            global_update_stats.inserted_provisional,
+            global_update_stats.projected_to_mature_plane,
+            global_update_stats.held_pending,
+            global_update_stats.pending_voxels,
+            global_update_stats.rejected_non_finite,
+            delayed_surface_stats.evaluated,
+            delayed_surface_stats.planar,
+            delayed_surface_stats.non_planar,
+            delayed_surface_stats.unknown,
         );
+        log::debug!(
+            "Frame {i} [color] status={} exposure_ratio={} (samples={}) median_blur={} px \
+             |w|={} deg/s saturated={} | candidates={} observations={} \
+             (rejected: saturated={} oblique={} blurry={}) color_updates={} | \
+             dense ok={dense_frame_ok} stored={dense_points_stored}",
+            coloring_log.status,
+            format_optional(coloring_log.exposure_ratio, 3),
+            coloring_log.exposure_samples,
+            format_optional(coloring_log.median_blur_px, 2),
+            format_optional(coloring_log.angular_speed_deg_s, 1),
+            format_optional(coloring_log.saturated_ratio, 3),
+            coloring_log.candidates,
+            coloring_log.observations,
+            coloring_log.rejected_saturated,
+            coloring_log.rejected_oblique,
+            coloring_log.rejected_blurry,
+            coloring_log.color_updates,
+        );
+        log_frame_timing(i, &timing);
+
+        // --- Save the voxelized colored frame cloud (same file name as the input PCD) ---
+        let pcd_file_name = pcd_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("cloud_{i}.pcd"));
+        let colored_cloud_file = if frame_colored_cloud.is_empty() {
+            log::trace!("Frame {i}: no colored points in the frame cloud");
+            None
+        } else {
+            // フレームごとの色付き点群の保存は無効化中。
+            // let relative_path = format!("{FRAME_COLORED_CLOUD_SUBDIR}/{pcd_file_name}");
+            // let path = format!("{save_dir}/{relative_path}");
+            // save_pcd_xyzrgb(&frame_colored_cloud, &path)?;
+            // log::debug!(
+            //     "Frame {i}: saved colored frame cloud {} voxels → {}",
+            //     frame_colored_cloud.len(),
+            //     path,
+            // );
+            // Some(relative_path)
+            None
+        };
 
         registration_results.push(FrameRegistrationResult {
             frame_index: i,
@@ -1810,7 +1825,29 @@ fn main() -> Result<()> {
             eskf_prior_cost,
             coloring: coloring_log,
         });
+        if let Some(frame) = frame_logs.last() {
+            log_frame_summary(
+                frame,
+                &FrameSummaryContext {
+                    frame_count,
+                    raw_points: source_pcd.len(),
+                    local_points: downsampled_source_points_for_local.len(),
+                    global_points: downsampled_source_points_for_global.len(),
+                    lidar_status: lidar_registration_status,
+                    icp_iterations,
+                    icp_stop_reason,
+                    z_recovery: vertical_recovery_pose,
+                },
+            );
+        }
     }
+    let run_time = run_start.elapsed();
+    log::info!(
+        "Processed {} frames in {:.1} s ({:.2} frames/s)",
+        frame_logs.len(),
+        run_time.as_secs_f64(),
+        frame_logs.len() as f64 / run_time.as_secs_f64().max(f64::EPSILON),
+    );
 
     log_timing_summary(&frame_logs);
     log_rmse_summary(&frame_logs, image_time_offset_sec);
@@ -1899,13 +1936,15 @@ fn main() -> Result<()> {
     let final_surface_stats = slam_map
         .global_voxel_map
         .classify_all_surface_voxels(&surface_filter_config);
+    let final_surface_time = final_surface_start.elapsed();
     log::info!(
-        "Final surface classification: evaluated={}, planar={}, non_planar={}, unknown={} in {:.2?}",
+        "Final surface classification: evaluated={}, planar={}, non_planar={}, unknown={} \
+         in {:.1} ms",
         final_surface_stats.evaluated,
         final_surface_stats.planar,
         final_surface_stats.non_planar,
         final_surface_stats.unknown,
-        final_surface_start.elapsed(),
+        duration_ms(final_surface_time),
     );
 
     let planar_world_map_rgb: Vec<PointXYZRGB> = slam_map
@@ -1941,6 +1980,8 @@ fn main() -> Result<()> {
     // 最終の色付き点群（リアルタイム表示と同じ細かさ。区画ごとに 1 回の訪問の点だけ）。
     let dense_build_start = Instant::now();
     let dense_result = dense_color_map.build();
+    // 区画ごとの訪問選択だけの時間（PCD の書き出しは含めない）。
+    let dense_build_time = dense_build_start.elapsed();
     let dense_summary = dense_result.summary;
     let dense_world_map_rgb_path = format!(
         "{}/voxel-{}_world_map_rgb_dense.pcd",
@@ -1963,7 +2004,7 @@ fn main() -> Result<()> {
         log::info!(
             "Saved dense colored world map: {} points ({} from the best visit of each tile, \
              {} filling cells missing from it) in {} cells, {} tiles; buffered {} points from \
-             {} frames; built in {:.2?} → {}",
+             {} frames; built in {:.1} ms → {}",
             dense_summary.points,
             dense_summary.primary_points,
             dense_summary.fill_points,
@@ -1971,7 +2012,7 @@ fn main() -> Result<()> {
             dense_summary.tiles,
             dense_summary.buffered_points,
             dense_summary.frames,
-            dense_build_start.elapsed(),
+            duration_ms(dense_build_time),
             dense_world_map_rgb_path,
         );
         if DENSE_COLOR_SAVE_FRAME_INDEX {
@@ -2050,25 +2091,220 @@ fn duration_ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1_000.0
 }
 
-/// 画像位置合わせの RMSE（輝度 0..255、パッチ平均除去後）を `初期->最終 (status)` で表す。
-fn format_visual_rmse(log: &VisualAlignmentLog) -> String {
-    match (log.initial_rmse, log.final_rmse) {
-        (Some(initial), Some(final_rmse)) => format!(
-            "image RMSE = {initial:>7.3} -> {final_rmse:>7.3} [gray] ({}{})",
-            log.status,
-            if log.update_applied { ", applied" } else { "" },
-        ),
-        _ => format!("image RMSE = {:>18} ({})", "-", log.status),
-    }
+/// フレームごとの要約（info）に使う値のうち、`FrameLog` に入っていないもの。
+struct FrameSummaryContext<'a> {
+    frame_count: usize,
+    raw_points: usize,
+    local_points: usize,
+    global_points: usize,
+    /// "ok" / "rejected" / "skipped"
+    lidar_status: &'a str,
+    icp_iterations: usize,
+    icp_stop_reason: &'a str,
+    z_recovery: bool,
 }
 
-/// LiDAR 点群位置合わせ (Point-to-Plane ICP) の最終 RMSE [m] を表す。
-fn format_lidar_rmse(icp_ok: bool, rmse: Option<f32>) -> String {
-    let status = if icp_ok { "ok" } else { "rejected" };
-    match rmse.filter(|value| value.is_finite()) {
-        Some(value) => format!("LiDAR RMSE = {value:>8.5} [m] ({status})"),
-        None => format!("LiDAR RMSE = {:>8} ({status})", "-"),
+/// 1 フレームの結果を 4 行で表示する（info）。
+///
+/// 1 行目は処理時間と点数、2〜4 行目は LiDAR 位置合わせ / 画像位置合わせ / 色付け。
+/// 2〜4 行目は `|` 区切りの列をそろえてあり、RMSE などを縦に見比べられる。
+fn log_frame_summary(frame: &FrameLog, context: &FrameSummaryContext) {
+    if !log::log_enabled!(log::Level::Info) {
+        return;
     }
+    let timing = &frame.timing;
+    log::info!(
+        "Frame {} [{}/{}] | processing {:>6.1} ms, file I/O {:>5.1} ms | \
+         points {} -> local {}, global {} | v {:.2} m/s",
+        frame.frame_index,
+        frame.frame_index + 1,
+        context.frame_count,
+        timing.processing_total_ms,
+        timing.load_pcd_ms + timing.load_image_ms,
+        context.raw_points,
+        context.local_points,
+        context.global_points,
+        frame.velocity_m_s,
+    );
+
+    // LiDAR（Point-to-Plane ICP）。RMSE [m]、補正量は IMU 予測からの差。
+    let lidar_rmse = frame.rmse.map_or_else(
+        || "RMSE -".to_string(),
+        |rmse| format!("RMSE {rmse:>8.5} m"),
+    );
+    let lidar_correspondences = if context.lidar_status == "skipped" {
+        "-".to_string()
+    } else {
+        format!(
+            "corr {:>5} ({:>4.1}%) rank {}",
+            frame.correspondence_count,
+            frame.correspondence_ratio * 100.0,
+            frame.observable_rank,
+        )
+    };
+    let lidar_iterations = format!(
+        "iter {} {}{}",
+        context.icp_iterations,
+        context.icp_stop_reason,
+        if context.z_recovery {
+            " +z_recovery"
+        } else {
+            ""
+        },
+    );
+    let lidar_correction = if frame.icp_ok {
+        format!(
+            "correction {:.4} m {:.3} deg",
+            frame.icp_translation_correction_m, frame.icp_rotation_correction_deg,
+        )
+    } else {
+        "correction -".to_string()
+    };
+    log::info!(
+        "  LiDAR {:<10} {:<22} | {:<25} | {:<24} | {}",
+        context.lidar_status,
+        lidar_rmse,
+        lidar_correspondences,
+        lidar_iterations,
+        lidar_correction,
+    );
+
+    // 画像位置合わせ。RMSE は輝度 0..255（パッチ平均除去後）、補正量は反映したときだけ。
+    let visual = &frame.visual_alignment;
+    let image_rmse = match (visual.initial_rmse, visual.final_rmse) {
+        (Some(initial), Some(final_rmse)) => format!("RMSE {initial:>6.2} -> {final_rmse:>6.2}"),
+        (Some(initial), None) => format!("RMSE {initial:>6.2}"),
+        _ => "RMSE -".to_string(),
+    };
+    let image_patches = if visual.matched_patches == 0 && visual.visible_patches == 0 {
+        "-".to_string()
+    } else {
+        format!(
+            "patches {}/{} occl {}",
+            visual.matched_patches, visual.visible_patches, visual.occluded_patches,
+        )
+    };
+    let image_keyframe = match visual.keyframe_frame_index {
+        Some(index) => format!(
+            "KF #{index} age {}{}",
+            visual.keyframe_age_frames,
+            visual
+                .visible_ratio
+                .map_or_else(String::new, |ratio| format!(" vis {ratio:.2}")),
+        ),
+        None => "KF -".to_string(),
+    };
+    let image_correction = if visual.update_applied {
+        format!(
+            "correction {:.4} m {:.3} deg",
+            visual.translation_correction_m, visual.rotation_correction_deg,
+        )
+    } else {
+        "correction -".to_string()
+    };
+    let keyframe_event = if visual.keyframe_event == "none" {
+        String::new()
+    } else {
+        format!(" | KF {}", visual.keyframe_event)
+    };
+    log::info!(
+        "  image {:<10} {:<22} | {:<25} | {:<24} | {}{}",
+        visual.status,
+        image_rmse,
+        image_patches,
+        image_keyframe,
+        image_correction,
+        keyframe_event,
+    );
+
+    // GlobalMap の色付け（ベストビュー方式）と、最終の色付き点群に貯めた点。
+    let coloring = &frame.coloring;
+    log::info!(
+        "  color {:<10} {:<22} | {:<25} | {:<24} | exposure {} blur {} px",
+        coloring.status,
+        format!(
+            "obs {:>5} / cand {:>5}",
+            coloring.observations, coloring.candidates
+        ),
+        format!("GlobalMap updates {:>5}", coloring.color_updates),
+        format!("dense +{}", coloring.dense_points_stored),
+        format_optional(coloring.exposure_ratio, 3),
+        format_optional(coloring.median_blur_px, 2),
+    );
+}
+
+type TimingField = fn(&FrameTiming) -> f64;
+
+/// フレーム処理の段階（互いに重ならない。処理の順）。段階の合計と `total_with_file_io_ms`
+/// の差は、どの段階にも入らない時間（ログ出力や結果の記録など）として別に表示する。
+const FRAME_TIMING_STAGES: [(&str, TimingField); 15] = [
+    ("load_pcd", |t| t.load_pcd_ms),
+    ("load_image", |t| t.load_image_ms),
+    ("timestamps", |t| t.timestamps_ms),
+    ("imu_predict", |t| t.imu_predict_ms),
+    ("rotation_trajectory", |t| t.rotation_trajectory_ms),
+    ("deskew", |t| t.deskew_ms),
+    ("downsample", |t| t.downsample_ms),
+    ("icp", |t| t.icp_ms),
+    ("visual_alignment", |t| t.visual_alignment_ms),
+    ("pose_update", |t| t.pose_update_ms),
+    ("global_filter", |t| t.global_filter_ms),
+    ("global_map_update", |t| t.global_map_update_ms),
+    ("delayed_surface", |t| t.delayed_surface_ms),
+    ("local_map_update", |t| t.local_map_update_ms),
+    ("coloring", |t| t.coloring_ms),
+];
+
+/// `icp_ms` の内訳。
+const ICP_TIMING_DETAILS: [(&str, TimingField); 4] = [
+    ("correspondence_search", |t| t.icp_correspondence_search_ms),
+    ("linear_system", |t| t.icp_linear_system_ms),
+    ("solver", |t| t.icp_solver_ms),
+    ("other", |t| t.icp_other_ms),
+];
+
+/// `coloring_ms` の内訳。
+const COLORING_TIMING_DETAILS: [(&str, TimingField); 7] = [
+    ("image_select", |t| t.coloring_image_select_ms),
+    ("image_pose", |t| t.coloring_image_pose_ms),
+    ("projection", |t| t.coloring_projection_ms),
+    ("colorize", |t| t.coloring_colorize_ms),
+    ("global_rgb", |t| t.coloring_global_rgb_ms),
+    ("frame_cloud", |t| t.coloring_frame_cloud_ms),
+    ("dense_map", |t| t.coloring_dense_map_ms),
+];
+
+/// どの段階にも入らない時間 [ms]。
+fn untracked_ms(timing: &FrameTiming) -> f64 {
+    let staged: f64 = FRAME_TIMING_STAGES.iter().map(|(_, get)| get(timing)).sum();
+    (timing.total_with_file_io_ms - staged).max(0.0)
+}
+
+fn format_timing_fields(timing: &FrameTiming, fields: &[(&str, TimingField)]) -> String {
+    fields
+        .iter()
+        .map(|(name, get)| format!("{name}={:.3}", get(timing)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// フレームごとの処理時間の内訳（debug）。
+fn log_frame_timing(frame_index: usize, timing: &FrameTiming) {
+    if !log::log_enabled!(log::Level::Debug) {
+        return;
+    }
+    log::debug!(
+        "Frame {frame_index} [time] total={:.3} processing={:.3} untracked={:.3} | {} [ms]",
+        timing.total_with_file_io_ms,
+        timing.processing_total_ms,
+        untracked_ms(timing),
+        format_timing_fields(timing, &FRAME_TIMING_STAGES),
+    );
+    log::debug!(
+        "Frame {frame_index} [time] icp: {} | coloring: {} [ms]",
+        format_timing_fields(timing, &ICP_TIMING_DETAILS),
+        format_timing_fields(timing, &COLORING_TIMING_DETAILS),
+    );
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2174,13 +2410,11 @@ fn log_rmse_summary(frame_logs: &[FrameLog], image_time_offset_sec: f64) {
         image_time_offset_sec * 1000.0,
     );
     for (visual_label, visual, lidar_label, lidar) in rows {
-        log::info!(
-            "  image {:<24} {:<55} | LiDAR {:<21} {}",
-            visual_label,
-            visual,
-            lidar_label,
-            lidar,
-        );
+        if lidar_label.is_empty() {
+            log::info!("  image {visual_label:<24} {visual}");
+        } else {
+            log::info!("  image {visual_label:<24} {visual:<55} | LiDAR {lidar_label:<21} {lidar}");
+        }
     }
 
     let mut status_counts: std::collections::BTreeMap<&str, usize> = Default::default();
@@ -2282,164 +2516,100 @@ fn log_coloring_summary(frame_logs: &[FrameLog]) {
     );
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, Default)]
 struct TimingStats {
-    name: &'static str,
     mean_ms: f64,
     p95_ms: f64,
     max_ms: f64,
 }
 
+/// 全フレームの処理時間を表で表示する。
+///
+/// share は、上 2 行と段階の行がフレーム全体（ファイル I/O 込み）に対する割合、
+/// 内訳の行は親の段階（icp / coloring）に対する割合。
 fn log_timing_summary(frame_logs: &[FrameLog]) {
     if frame_logs.is_empty() {
         return;
     }
-
-    let stages: [(&str, fn(&FrameTiming) -> f64); 15] = [
-        ("load_pcd", |t| t.load_pcd_ms),
-        ("timestamps", |t| t.timestamps_ms),
-        ("imu_predict", |t| t.imu_predict_ms),
-        ("rotation_trajectory", |t| t.rotation_trajectory_ms),
-        ("deskew", |t| t.deskew_ms),
-        ("downsample", |t| t.downsample_ms),
-        ("build_source_maps", |t| t.build_source_maps_ms),
-        ("icp", |t| t.icp_ms),
-        ("visual_alignment", |t| t.visual_alignment_ms),
-        ("pose_update", |t| t.pose_update_ms),
-        ("global_filter", |t| t.global_filter_ms),
-        ("global_map_update", |t| t.global_map_update_ms),
-        ("delayed_surface", |t| t.delayed_surface_ms),
-        ("local_map_update", |t| t.local_map_update_ms),
-        ("coloring", |t| t.coloring_ms),
-    ];
-    let mut summaries: Vec<TimingStats> = stages
-        .into_iter()
-        .map(|(name, get)| timing_stats(name, frame_logs, get))
-        .collect();
-    summaries.sort_by(|left, right| right.mean_ms.total_cmp(&left.mean_ms));
-
-    let processing_total = timing_stats("processing_total", frame_logs, |t| t.processing_total_ms);
-    let wall_total = timing_stats("total_with_file_io", frame_logs, |t| {
-        t.total_with_file_io_ms
-    });
-    log::info!(
-        "Timing summary for {} frames [ms]: processing mean={:.3}, p95={:.3}, max={:.3}; \
-         with_file_io mean={:.3}, p95={:.3}, max={:.3}",
-        frame_logs.len(),
-        processing_total.mean_ms,
-        processing_total.p95_ms,
-        processing_total.max_ms,
-        wall_total.mean_ms,
-        wall_total.p95_ms,
-        wall_total.max_ms,
-    );
-    for (rank, summary) in summaries.iter().enumerate() {
-        let share = if wall_total.mean_ms > 0.0 {
-            summary.mean_ms / wall_total.mean_ms * 100.0
+    let row = |label: &str, stats: TimingStats, reference_mean_ms: f64| {
+        let share = if reference_mean_ms > 0.0 {
+            stats.mean_ms / reference_mean_ms * 100.0
         } else {
             0.0
         };
         log::info!(
-            "Timing rank {:>2}: {:<20} mean={:>9.3} ms ({:>5.1}%), p95={:>9.3} ms, max={:>9.3} ms",
-            rank + 1,
-            summary.name,
-            summary.mean_ms,
+            "  {label:<34} {:>9.3} {:>9.3} {:>9.3} {:>6.1}%",
+            stats.mean_ms,
+            stats.p95_ms,
+            stats.max_ms,
             share,
-            summary.p95_ms,
-            summary.max_ms,
         );
-    }
-
-    let icp_details: [(&str, fn(&FrameTiming) -> f64); 4] = [
-        ("correspondence_search", |t| t.icp_correspondence_search_ms),
-        ("linear_system", |t| t.icp_linear_system_ms),
-        ("solver", |t| t.icp_solver_ms),
-        ("other", |t| t.icp_other_ms),
-    ];
-    let mut icp_summaries: Vec<TimingStats> = icp_details
-        .into_iter()
-        .map(|(name, get)| timing_stats(name, frame_logs, get))
-        .collect();
-    icp_summaries.sort_by(|left, right| right.mean_ms.total_cmp(&left.mean_ms));
-    for summary in icp_summaries {
-        let share = if summaries
+    };
+    let ranked = |fields: &[(&'static str, TimingField)]| -> Vec<(&'static str, TimingStats)> {
+        let mut stats: Vec<(&'static str, TimingStats)> = fields
             .iter()
-            .find(|summary| summary.name == "icp")
-            .is_some_and(|summary| summary.mean_ms > 0.0)
-        {
-            let icp_mean = summaries
-                .iter()
-                .find(|summary| summary.name == "icp")
-                .map_or(0.0, |summary| summary.mean_ms);
-            summary.mean_ms / icp_mean * 100.0
-        } else {
-            0.0
-        };
-        log::info!(
-            "ICP timing: {:<21} mean={:>9.3} ms ({:>5.1}% of ICP), p95={:>9.3} ms, max={:>9.3} ms",
-            summary.name,
-            summary.mean_ms,
-            share,
-            summary.p95_ms,
-            summary.max_ms,
-        );
+            .map(|(name, get)| (*name, timing_stats(frame_logs, *get)))
+            .collect();
+        stats.sort_by(|left, right| right.1.mean_ms.total_cmp(&left.1.mean_ms));
+        stats
+    };
+
+    let total = timing_stats(frame_logs, |t| t.total_with_file_io_ms);
+    let processing = timing_stats(frame_logs, |t| t.processing_total_ms);
+    log::info!("Timing summary for {} frames [ms]:", frame_logs.len());
+    log::info!(
+        "  {:<34} {:>9} {:>9} {:>9} {:>7}",
+        "",
+        "mean",
+        "p95",
+        "max",
+        "share"
+    );
+    row("frame total (with file I/O)", total, total.mean_ms);
+    row("processing (without file I/O)", processing, total.mean_ms);
+
+    log::info!("  stages, slowest first:");
+    for (rank, (name, stats)) in ranked(&FRAME_TIMING_STAGES).into_iter().enumerate() {
+        row(&format!("{:>2}. {name}", rank + 1), stats, total.mean_ms);
+    }
+    row(
+        "    untracked (logging etc.)",
+        timing_stats(frame_logs, untracked_ms),
+        total.mean_ms,
+    );
+
+    let icp_mean_ms = timing_stats(frame_logs, |t| t.icp_ms).mean_ms;
+    log::info!("  icp breakdown (share of icp):");
+    for (name, stats) in ranked(&ICP_TIMING_DETAILS) {
+        row(&format!("    {name}"), stats, icp_mean_ms);
     }
 
-    let coloring_details: [(&str, fn(&FrameTiming) -> f64); 6] = [
-        ("image_select", |t| t.coloring_image_select_ms),
-        ("image_load", |t| t.coloring_image_load_ms),
-        ("image_pose", |t| t.coloring_image_pose_ms),
-        ("projection", |t| t.coloring_projection_ms),
-        ("colorize", |t| t.coloring_colorize_ms),
-        ("global_rgb", |t| t.coloring_global_rgb_ms),
-    ];
-    let coloring_mean = summaries
-        .iter()
-        .find(|summary| summary.name == "coloring")
-        .map_or(0.0, |summary| summary.mean_ms);
-    let mut coloring_summaries: Vec<TimingStats> = coloring_details
-        .into_iter()
-        .map(|(name, get)| timing_stats(name, frame_logs, get))
-        .collect();
-    coloring_summaries.sort_by(|left, right| right.mean_ms.total_cmp(&left.mean_ms));
-    for summary in coloring_summaries {
-        let share = if coloring_mean > 0.0 {
-            summary.mean_ms / coloring_mean * 100.0
-        } else {
-            0.0
-        };
-        log::info!(
-            "Coloring timing: {:<16} mean={:>9.3} ms ({:>5.1}% of coloring), p95={:>9.3} ms, max={:>9.3} ms",
-            summary.name,
-            summary.mean_ms,
-            share,
-            summary.p95_ms,
-            summary.max_ms,
-        );
+    let coloring_mean_ms = timing_stats(frame_logs, |t| t.coloring_ms).mean_ms;
+    log::info!("  coloring breakdown (share of coloring):");
+    for (name, stats) in ranked(&COLORING_TIMING_DETAILS) {
+        row(&format!("    {name}"), stats, coloring_mean_ms);
     }
 }
 
-fn timing_stats(
-    name: &'static str,
-    frame_logs: &[FrameLog],
-    get: fn(&FrameTiming) -> f64,
-) -> TimingStats {
+/// mean / p95（nearest-rank）/ max。非有限値は除く。
+fn timing_stats(frame_logs: &[FrameLog], get: TimingField) -> TimingStats {
     let mut values: Vec<f64> = frame_logs
         .iter()
         .map(|frame| get(&frame.timing))
         .filter(|value| value.is_finite())
         .collect();
+    if values.is_empty() {
+        return TimingStats::default();
+    }
     values.sort_by(f64::total_cmp);
-    let mean_ms = values.iter().sum::<f64>() / values.len().max(1) as f64;
     let p95_index = ((values.len() as f64 * 0.95).ceil() as usize)
         .saturating_sub(1)
-        .min(values.len().saturating_sub(1));
+        .min(values.len() - 1);
 
     TimingStats {
-        name,
-        mean_ms,
-        p95_ms: values.get(p95_index).copied().unwrap_or_default(),
-        max_ms: values.last().copied().unwrap_or_default(),
+        mean_ms: values.iter().sum::<f64>() / values.len() as f64,
+        p95_ms: values[p95_index],
+        max_ms: values[values.len() - 1],
     }
 }
 

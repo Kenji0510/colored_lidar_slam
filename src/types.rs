@@ -86,16 +86,25 @@ pub struct ProcessTimes {
 /// The `icp_*` detail fields are a breakdown of `icp_ms`, and the `coloring_*`
 /// detail fields are a breakdown of `coloring_ms`; neither must be added to the
 /// top-level stages a second time.
+///
+/// File I/O (`load_pcd_ms`, `load_image_ms`) is included in
+/// `total_with_file_io_ms` and excluded from `processing_total_ms`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FrameTiming {
+    /// Reading the input PCD file (file I/O).
     pub load_pcd_ms: f64,
+    /// Reading and decoding the selected RGB image (file I/O).
+    /// Older logs stored this as part of coloring (`coloring_image_load_ms`).
+    #[serde(alias = "coloring_image_load_ms")]
+    pub load_image_ms: f64,
     pub timestamps_ms: f64,
+    /// ESKF propagation (and the static initialization on the first frame).
     pub imu_predict_ms: f64,
     pub rotation_trajectory_ms: f64,
     pub deskew_ms: f64,
+    /// Voxel downsampling, including the source voxel maps used by ICP.
     pub downsample_ms: f64,
-    pub build_source_maps_ms: f64,
     pub icp_ms: f64,
     /// Grayscale conversion, direct image alignment and reference patch updates.
     pub visual_alignment_ms: f64,
@@ -106,9 +115,9 @@ pub struct FrameTiming {
     pub local_map_update_ms: f64,
     /// Total time spent coloring the registered frame (sum of `coloring_*`).
     pub coloring_ms: f64,
-    /// Per-frame processing time excluding PCD file I/O.
+    /// Per-frame processing time excluding file I/O (`load_pcd_ms`, `load_image_ms`).
     pub processing_total_ms: f64,
-    /// Per-frame wall time including PCD file I/O.
+    /// Per-frame wall time including file I/O.
     pub total_with_file_io_ms: f64,
     /// Time spent finding ICP correspondences, including final validation.
     pub icp_correspondence_search_ms: f64,
@@ -120,8 +129,6 @@ pub struct FrameTiming {
     pub icp_other_ms: f64,
     /// Time spent finding the image nearest to the LiDAR mid-time.
     pub coloring_image_select_ms: f64,
-    /// Time spent loading and decoding the selected RGB image.
-    pub coloring_image_load_ms: f64,
     /// Time spent predicting the LiDAR/camera pose at the image timestamp.
     pub coloring_image_pose_ms: f64,
     /// Time spent projecting deskewed points into the image.
@@ -130,6 +137,10 @@ pub struct FrameTiming {
     pub coloring_colorize_ms: f64,
     /// Time spent sampling image colors for the GlobalMap input points.
     pub coloring_global_rgb_ms: f64,
+    /// Time spent voxelizing the colored frame cloud.
+    pub coloring_frame_cloud_ms: f64,
+    /// Time spent filtering, voxelizing and buffering points for the dense color map.
+    pub coloring_dense_map_ms: f64,
 }
 
 /// Image-only diagnostics. ICP quality fields retain their pre-visual meaning.

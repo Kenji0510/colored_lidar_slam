@@ -124,21 +124,13 @@ pub fn save_pcd_xyzcov(points: &[PointXYZCov], file_path: &str) -> Result<()> {
 }
 
 pub fn load_pcd_xyzit(file_path: &str) -> Result<Vec<PointXYZIT>> {
-    let reader = match Reader::open(file_path) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Failed to open PCD file: {}", e);
-            return Err(anyhow::anyhow!("Failed to open PCD file: {}", e));
-        }
-    };
+    // エラーは呼び出し側（main）で表示されるので、ここでは出力せずファイル名を付けて返す。
+    let reader = Reader::open(file_path)
+        .map_err(|e| anyhow::anyhow!("Failed to open PCD file {file_path}: {e}"))?;
 
-    let points: Vec<PointXYZIT> = match reader.collect() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("Failed to read PCD data: {}", e);
-            return Err(anyhow::anyhow!("Failed to read PCD data: {}", e));
-        }
-    };
+    let points: Vec<PointXYZIT> = reader
+        .collect::<Result<_, _>>()
+        .map_err(|e| anyhow::anyhow!("Failed to read PCD data from {file_path}: {e}"))?;
 
     Ok(points)
 }

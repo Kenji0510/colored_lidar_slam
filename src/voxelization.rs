@@ -213,8 +213,8 @@ fn warn_if_morton_extent_exceeded(
     let max_idx_z = ((max_corner.z - min_corner.z) * inv_voxel).floor() as u64;
 
     if max_idx_x > 0x1f_ffff || max_idx_y > 0x1f_ffff || max_idx_z > 0x1f_ffff {
-        eprintln!(
-            "Warning: point cloud extent exceeds Morton code 21-bit limit. Key collision may occur."
+        log::warn!(
+            "Point cloud extent exceeds the Morton code 21-bit limit; voxel keys may collide"
         );
     }
 }
