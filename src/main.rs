@@ -267,7 +267,7 @@ const GLOBAL_MAP_BLOCK_INDEX_SIZE_M: f32 = 1.0;
 // このセンサー構成では、走行全体で 1 フレームあたり約 1800 個の GlobalMap
 // voxel が増える。入力フレーム数から最終容量を先に確保し、実行途中の巨大な
 // HashMap 再配置（数百 ms のスパイク）を避ける。
-const GLOBAL_MAP_EXPECTED_NEW_VOXELS_PER_FRAME: usize = 2048;
+const GLOBAL_MAP_EXPECTED_NEW_VOXELS_PER_FRAME: usize = 6000;
 
 const LOCAL_KNN_K: usize = 5;
 const GLOBAL_KNN_K: usize = 5;

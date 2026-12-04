@@ -69,12 +69,6 @@ pub struct VisualAlignmentConfig {
     // --- 最適化 ---
     pub min_patches: usize,
     pub max_iterations_per_level: usize,
-    /// 位置合わせの最適化（パッチの評価と正規方程式の構築）に使うスレッド数。
-    ///
-    /// 1 フレームで 30 回近く小さな並列処理を呼ぶので、スレッドを起こす時間が効く。
-    /// 共有の rayon プール（全コア）では呼び出しごとの待ちが大きく、かえって遅くなる
-    /// 環境があるため、少数スレッドの専用プールで動かす。1 なら逐次に実行する。
-    pub optimization_threads: usize,
     /// Stddev of one patch, in grayscale units. Information is averaged over
     /// 81 pixels to avoid treating a correlated patch as 81 independent poses.
     pub patch_sigma: f64,
@@ -105,7 +99,6 @@ impl Default for VisualAlignmentConfig {
             max_consecutive_failures: 5,
             min_patches: 20,
             max_iterations_per_level: 5,
-            optimization_threads: 4,
             patch_sigma: 10.0,
             huber_delta: 10.0,
             max_initial_patch_rmse: 45.0,
@@ -125,7 +118,6 @@ impl VisualAlignmentConfig {
             && self.min_keyframe_points >= self.min_patches
             && self.max_keyframe_points >= self.min_keyframe_points
             && self.max_iterations_per_level > 0
-            && self.optimization_threads > 0
             && self.max_keyframe_age_frames > 0
             && self.min_keyframe_frames <= self.max_keyframe_age_frames
             && self.max_consecutive_failures > 0
@@ -1428,35 +1420,6 @@ fn correction(prior: &NavState, state: &NavState, filter: &Eskf) -> (f64, f64) {
 // フレームごとの処理
 // ---------------------------------------------------------------------------
 
-/// 最適化用の専用スレッドプール（`optimization_threads` 本。1 本なら逐次に実行される）。
-/// 作れなかったときは共有の rayon プールで動かす。
-fn optimization_pool<'a>(
-    slot: &'a mut Option<(usize, Option<rayon::ThreadPool>)>,
-    config: &VisualAlignmentConfig,
-) -> Option<&'a rayon::ThreadPool> {
-    let threads = config.optimization_threads;
-    if slot
-        .as_ref()
-        .is_none_or(|(built_for, _)| *built_for != threads)
-    {
-        let pool = match rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|index| format!("visual-opt-{index}"))
-            .build()
-        {
-            Ok(pool) => Some(pool),
-            Err(error) => {
-                log::warn!(
-                    "visual alignment thread pool unavailable ({error}); using the shared pool"
-                );
-                None
-            }
-        };
-        *slot = Some((threads, pool));
-    }
-    slot.as_ref().and_then(|(_, pool)| pool.as_ref())
-}
-
 /// 1 フレーム分の入力。
 pub struct VisualFrame<'a> {
     pub imu: &'a [IMU],
@@ -1478,9 +1441,6 @@ pub struct VisualFrame<'a> {
 
 #[derive(Default)]
 pub struct VisualAligner {
-    /// 最適化用の専用スレッドプール（最初の位置合わせで作る）。作ったときのスレッド数と、
-    /// 作れなかったときは None を持つ（作れなかったら同じスレッド数では作り直さない）。
-    optimization_pool: Option<(usize, Option<rayon::ThreadPool>)>,
     pub config: VisualAlignmentConfig,
     keyframe: Option<Keyframe>,
     consecutive_failures: u32,
@@ -1590,21 +1550,15 @@ impl VisualAligner {
             report.occluded_patches = visibility.occluded;
             report.matched_patches = visibility.visible.len();
             if visibility.visible.len() >= config.min_patches {
-                let mut run = || {
-                    optimize(
-                        &config,
-                        &observation,
-                        &images,
-                        keyframe,
-                        &visibility.visible,
-                        filter,
-                        &mut report,
-                    )
-                };
-                visual_ok = match optimization_pool(&mut self.optimization_pool, &config) {
-                    Some(pool) => pool.install(run),
-                    None => run(),
-                };
+                visual_ok = optimize(
+                    &config,
+                    &observation,
+                    &images,
+                    keyframe,
+                    &visibility.visible,
+                    filter,
+                    &mut report,
+                );
             } else {
                 report.status = "insufficient_patches".into();
             }
