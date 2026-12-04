@@ -69,6 +69,12 @@ pub struct VisualAlignmentConfig {
     // --- 最適化 ---
     pub min_patches: usize,
     pub max_iterations_per_level: usize,
+    /// 位置合わせの最適化（パッチの評価と正規方程式の構築）に使うスレッド数。
+    ///
+    /// 1 フレームで 30 回近く小さな並列処理を呼ぶので、スレッドを起こす時間が効く。
+    /// 共有の rayon プール（全コア）では呼び出しごとの待ちが大きく、かえって遅くなる
+    /// 環境があるため、少数スレッドの専用プールで動かす。1 なら逐次に実行する。
+    pub optimization_threads: usize,
     /// Stddev of one patch, in grayscale units. Information is averaged over
     /// 81 pixels to avoid treating a correlated patch as 81 independent poses.
     pub patch_sigma: f64,
@@ -99,6 +105,7 @@ impl Default for VisualAlignmentConfig {
             max_consecutive_failures: 5,
             min_patches: 20,
             max_iterations_per_level: 5,
+            optimization_threads: 4,
             patch_sigma: 10.0,
             huber_delta: 10.0,
             max_initial_patch_rmse: 45.0,
@@ -118,6 +125,7 @@ impl VisualAlignmentConfig {
             && self.min_keyframe_points >= self.min_patches
             && self.max_keyframe_points >= self.min_keyframe_points
             && self.max_iterations_per_level > 0
+            && self.optimization_threads > 0
             && self.max_keyframe_age_frames > 0
             && self.min_keyframe_frames <= self.max_keyframe_age_frames
             && self.max_consecutive_failures > 0
@@ -1109,39 +1117,112 @@ fn build_system(
         pixels: 0,
     };
     let information_per_pixel = 1.0 / (config.patch_sigma.powi(2) * PATCH_PIXELS as f64);
+    // 1 画素分のコストを足し、正規方程式に使う重みを返す。
+    let add_pixel_cost = |system: &mut VisualSystem, residual: f64| {
+        let (weight, loss) = huber(residual, config.huber_delta);
+        system.cost += loss * information_per_pixel;
+        system.squared_error += residual * residual;
+        system.pixels += 1;
+        weight * information_per_pixel
+    };
+    let patch = |index: usize| &keyframe.points[index].patches[level_index];
+
+    // パッチの評価（投影・輝度・ヤコビアン）はパッチごとに独立なので並列に行い、元の順に並べる。
+    // 和はどれもパッチ順・画素順に足す（1 パッチずつ逐次に足していた頃と同じ順序なので、
+    // 値もビット単位で一致する）。
     // A fixed patch/pixel set is used across each level and its line search.
     // If a candidate loses a patch, reject it instead of rewarding lost data.
-    for &index in indices {
-        let evaluation = evaluate_patch(
-            &keyframe.points[index].patches[level_index],
-            level,
-            pose,
-            linearization,
-        )?;
-        for i in 0..PATCH_PIXELS {
-            let residual = evaluation.residuals[i];
-            let (weight, loss) = huber(residual, config.huber_delta);
-            system.cost += loss * information_per_pixel;
-            system.squared_error += residual * residual;
-            system.pixels += 1;
-            if linearization.is_some() {
-                let j = evaluation.jacobians[i];
-                let w = weight * information_per_pixel;
-                system.rhs -= j * (w * residual);
-                for row in 0..ERROR_STATE_DIM {
-                    for col in row..ERROR_STATE_DIM {
-                        system.information[(row, col)] += w * j[row] * j[col];
-                    }
-                }
+    let Some(linearization) = linearization else {
+        // 直線探索などのコストだけの評価。ヤコビアンは使わないので残差だけを集める。
+        let mut residuals: Vec<Option<[f64; PATCH_PIXELS]>> = Vec::new();
+        indices
+            .par_iter()
+            .map(|&index| evaluate_patch(patch(index), level, pose, None).map(|e| e.residuals))
+            .collect_into_vec(&mut residuals);
+        for patch_residuals in &residuals {
+            for &residual in patch_residuals.as_ref()? {
+                add_pixel_cost(&mut system, residual);
             }
         }
+        return Some(system);
+    };
+
+    let mut evaluations: Vec<Option<PatchEvaluation>> = Vec::new();
+    indices
+        .par_iter()
+        .map(|&index| evaluate_patch(patch(index), level, pose, Some(linearization)))
+        .collect_into_vec(&mut evaluations);
+    if evaluations.iter().any(Option::is_none) {
+        return None;
     }
+    let evaluations: Vec<&PatchEvaluation> = evaluations.iter().flatten().collect();
+    let mut weights = Vec::with_capacity(evaluations.len() * PATCH_PIXELS);
+    for evaluation in &evaluations {
+        for &residual in &evaluation.residuals {
+            weights.push(add_pixel_cost(&mut system, residual));
+        }
+    }
+    add_normal_equations(&mut system, &evaluations, &weights);
     for row in 1..ERROR_STATE_DIM {
         for col in 0..row {
             system.information[(row, col)] = system.information[(col, row)];
         }
     }
     Some(system)
+}
+
+/// 情報行列の上三角と右辺を足す。各要素はパッチ順・画素順の和で、要素どうしは独立している。
+/// 行をスレッド数ぶんのグループに分けて並列に計算する。どの要素も足す順序は逐次の場合と
+/// 同じなので、値はスレッド数によらず一致する（各グループは評価結果を 1 回だけ読む）。
+fn add_normal_equations(
+    system: &mut VisualSystem,
+    evaluations: &[&PatchEvaluation],
+    weights: &[f64],
+) {
+    let groups = balanced_row_groups(rayon::current_num_threads());
+    let sums: Vec<Vec<(usize, [f64; ERROR_STATE_DIM], f64)>> = groups
+        .par_iter()
+        .with_max_len(1)
+        .map(|rows| {
+            let mut information = vec![[0.0f64; ERROR_STATE_DIM]; rows.len()];
+            let mut rhs = vec![0.0f64; rows.len()];
+            let pixels = evaluations
+                .iter()
+                .flat_map(|evaluation| evaluation.jacobians.iter().zip(&evaluation.residuals));
+            for ((j, &residual), &w) in pixels.zip(weights) {
+                for (k, &row) in rows.iter().enumerate() {
+                    rhs[k] -= j[row] * (w * residual);
+                    for col in row..ERROR_STATE_DIM {
+                        information[k][col] += w * j[row] * j[col];
+                    }
+                }
+            }
+            rows.iter()
+                .enumerate()
+                .map(|(k, &row)| (row, information[k], rhs[k]))
+                .collect()
+        })
+        .collect();
+    for (row, information, rhs) in sums.into_iter().flatten() {
+        system.rhs[row] = rhs;
+        for (col, &value) in information.iter().enumerate().skip(row) {
+            system.information[(row, col)] = value;
+        }
+    }
+}
+
+/// 行 r が受け持つ要素（情報行列の上三角 15 − r 個と右辺 1 個）の数がそろうように、
+/// 行を `groups` 個に分ける（要素の多い行から、いちばん空いているグループへ入れる）。
+fn balanced_row_groups(groups: usize) -> Vec<Vec<usize>> {
+    let groups = groups.clamp(1, ERROR_STATE_DIM);
+    let mut rows_of = vec![Vec::new(); groups];
+    let mut load = vec![0usize; groups];
+    for row in 0..ERROR_STATE_DIM {
+        let group = (0..groups).min_by_key(|&g| (load[g], g)).unwrap_or(0);
+        rows_of[group].push(row);
+        load[group] += ERROR_STATE_DIM - row + 1;
+    }
+    rows_of
 }
 
 /// K の見えているパッチに今の画像を合わせ、採用できれば ESKF を更新する。
@@ -1173,8 +1254,9 @@ fn optimize(
         let Some(pose) = observation.camera_pose(&state) else {
             continue;
         };
+        // パッチごとに独立なので並列に判定する（collect は元の順を保つ）。
         let active: Vec<usize> = indices
-            .iter()
+            .par_iter()
             .copied()
             .filter(|&i| {
                 evaluate_patch(&keyframe.points[i].patches[level_index], level, &pose, None)
@@ -1346,6 +1428,35 @@ fn correction(prior: &NavState, state: &NavState, filter: &Eskf) -> (f64, f64) {
 // フレームごとの処理
 // ---------------------------------------------------------------------------
 
+/// 最適化用の専用スレッドプール（`optimization_threads` 本。1 本なら逐次に実行される）。
+/// 作れなかったときは共有の rayon プールで動かす。
+fn optimization_pool<'a>(
+    slot: &'a mut Option<(usize, Option<rayon::ThreadPool>)>,
+    config: &VisualAlignmentConfig,
+) -> Option<&'a rayon::ThreadPool> {
+    let threads = config.optimization_threads;
+    if slot
+        .as_ref()
+        .is_none_or(|(built_for, _)| *built_for != threads)
+    {
+        let pool = match rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("visual-opt-{index}"))
+            .build()
+        {
+            Ok(pool) => Some(pool),
+            Err(error) => {
+                log::warn!(
+                    "visual alignment thread pool unavailable ({error}); using the shared pool"
+                );
+                None
+            }
+        };
+        *slot = Some((threads, pool));
+    }
+    slot.as_ref().and_then(|(_, pool)| pool.as_ref())
+}
+
 /// 1 フレーム分の入力。
 pub struct VisualFrame<'a> {
     pub imu: &'a [IMU],
@@ -1367,6 +1478,9 @@ pub struct VisualFrame<'a> {
 
 #[derive(Default)]
 pub struct VisualAligner {
+    /// 最適化用の専用スレッドプール（最初の位置合わせで作る）。作ったときのスレッド数と、
+    /// 作れなかったときは None を持つ（作れなかったら同じスレッド数では作り直さない）。
+    optimization_pool: Option<(usize, Option<rayon::ThreadPool>)>,
     pub config: VisualAlignmentConfig,
     keyframe: Option<Keyframe>,
     consecutive_failures: u32,
@@ -1476,15 +1590,21 @@ impl VisualAligner {
             report.occluded_patches = visibility.occluded;
             report.matched_patches = visibility.visible.len();
             if visibility.visible.len() >= config.min_patches {
-                visual_ok = optimize(
-                    &config,
-                    &observation,
-                    &images,
-                    keyframe,
-                    &visibility.visible,
-                    filter,
-                    &mut report,
-                );
+                let mut run = || {
+                    optimize(
+                        &config,
+                        &observation,
+                        &images,
+                        keyframe,
+                        &visibility.visible,
+                        filter,
+                        &mut report,
+                    )
+                };
+                visual_ok = match optimization_pool(&mut self.optimization_pool, &config) {
+                    Some(pool) => pool.install(run),
+                    None => run(),
+                };
             } else {
                 report.status = "insufficient_patches".into();
             }
@@ -2016,6 +2136,168 @@ mod tests {
             in_view > 0 && in_view < index.blocks().len() / 2,
             "{in_view}"
         );
+    }
+
+    /// 並列化する前の `build_system`（1 パッチずつ評価して、その場で足していく）。
+    fn sequential_build_system_reference(
+        config: &VisualAlignmentConfig,
+        keyframe: &Keyframe,
+        indices: &[usize],
+        level_index: usize,
+        level: &ImageLevel,
+        pose: &Matrix4<f64>,
+        linearization: Option<&CameraLinearization>,
+    ) -> Option<VisualSystem> {
+        let mut system = VisualSystem {
+            information: Matrix15::zeros(),
+            rhs: Vector15::zeros(),
+            cost: 0.0,
+            squared_error: 0.0,
+            pixels: 0,
+        };
+        let information_per_pixel = 1.0 / (config.patch_sigma.powi(2) * PATCH_PIXELS as f64);
+        for &index in indices {
+            let evaluation = evaluate_patch(
+                &keyframe.points[index].patches[level_index],
+                level,
+                pose,
+                linearization,
+            )?;
+            for i in 0..PATCH_PIXELS {
+                let residual = evaluation.residuals[i];
+                let (weight, loss) = huber(residual, config.huber_delta);
+                system.cost += loss * information_per_pixel;
+                system.squared_error += residual * residual;
+                system.pixels += 1;
+                if linearization.is_some() {
+                    let j = evaluation.jacobians[i];
+                    let w = weight * information_per_pixel;
+                    system.rhs -= j * (w * residual);
+                    for row in 0..ERROR_STATE_DIM {
+                        for col in row..ERROR_STATE_DIM {
+                            system.information[(row, col)] += w * j[row] * j[col];
+                        }
+                    }
+                }
+            }
+        }
+        for row in 1..ERROR_STATE_DIM {
+            for col in 0..row {
+                system.information[(row, col)] = system.information[(col, row)];
+            }
+        }
+        Some(system)
+    }
+
+    fn assert_same_system(actual: &VisualSystem, expected: &VisualSystem) {
+        assert_eq!(actual.pixels, expected.pixels);
+        assert_eq!(actual.cost.to_bits(), expected.cost.to_bits());
+        assert_eq!(
+            actual.squared_error.to_bits(),
+            expected.squared_error.to_bits()
+        );
+        for (a, e) in actual.rhs.iter().zip(expected.rhs.iter()) {
+            assert_eq!(a.to_bits(), e.to_bits());
+        }
+        for (a, e) in actual.information.iter().zip(expected.information.iter()) {
+            assert_eq!(a.to_bits(), e.to_bits());
+        }
+    }
+
+    #[test]
+    fn row_groups_cover_every_row_once_and_balance_the_work() {
+        for groups in 1..=20 {
+            let rows_of = balanced_row_groups(groups);
+            assert_eq!(rows_of.len(), groups.clamp(1, ERROR_STATE_DIM));
+            let mut all: Vec<usize> = rows_of.iter().flatten().copied().collect();
+            all.sort_unstable();
+            assert_eq!(all, (0..ERROR_STATE_DIM).collect::<Vec<_>>());
+        }
+        let loads: Vec<usize> = balanced_row_groups(4)
+            .iter()
+            .map(|rows| rows.iter().map(|row| ERROR_STATE_DIM - row + 1).sum())
+            .collect();
+        assert!(
+            loads.iter().max().unwrap() - loads.iter().min().unwrap() <= 2,
+            "{loads:?}"
+        );
+    }
+
+    #[test]
+    fn parallel_build_system_matches_sequential_bit_for_bit_for_any_thread_count() {
+        let camera = camera();
+        let cfg = config();
+        let map = planar_map(5.0, 5.0, 4.0, 0.05);
+        let open = DepthBuffer::build(
+            &frame_points(&camera, 5.0),
+            &Matrix4::identity(),
+            &camera,
+            cfg.depth_buffer_cell_px,
+            cfg.min_depth_m,
+        );
+        let reference_images = pyramid(&render_plane(&camera, Matrix4::identity(), 0), &camera);
+        let (keyframe, _) = build_keyframe(
+            &cfg,
+            reference_images,
+            Matrix4::identity(),
+            0,
+            0.0,
+            full_scan(&map),
+            &open,
+        )
+        .unwrap();
+        // 少しずれた位置から撮った画像（残差が 0 にならず、Huber の外側の画素も出る）。
+        let shifted = Matrix4::new_translation(&Vector3::new(0.04, -0.03, 0.02))
+            * UnitQuaternion::from_euler_angles(0.004, -0.006, 0.01).to_homogeneous();
+        let images = pyramid(&render_plane(&camera, shifted, 9), &camera);
+        let filter = filter();
+        let observation = ImageObservation {
+            filter: &filter,
+            imu: &[],
+            t_start: 0.0,
+            t_image: 0.0,
+            camera_from_lidar: &Matrix4::identity(),
+        };
+        let linearization = observation.linearize(&filter.state).unwrap();
+        let indices =
+            keyframe_visibility(&cfg, &keyframe, &linearization.pose, &images[0], &open).visible;
+        assert!(indices.len() >= cfg.min_patches);
+
+        for (level_index, level) in images.iter().enumerate() {
+            for lin in [Some(&linearization), None] {
+                let expected = sequential_build_system_reference(
+                    &cfg,
+                    &keyframe,
+                    &indices,
+                    level_index,
+                    level,
+                    &linearization.pose,
+                    lin,
+                )
+                .unwrap();
+                assert!(expected.squared_error > 0.0);
+                for threads in [1, 3, 4] {
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .unwrap();
+                    let actual = pool
+                        .install(|| {
+                            build_system(
+                                &cfg,
+                                &keyframe,
+                                &indices,
+                                level_index,
+                                level,
+                                &linearization.pose,
+                                lin,
+                            )
+                        })
+                        .unwrap();
+                    assert_same_system(&actual, &expected);
+                }
+            }
+        }
     }
 
     #[test]
