@@ -308,16 +308,42 @@ const SURFACE_CUBE_MAX_CACHED_BRICKS: usize = 27;
 /// 本体の `VoxelMap` は 1 エントリ数百バイトあり、GlobalMap が数百万セルになると
 /// キャッシュに乗らない。平面判定は 5³ 近傍を大量に引くので、本体を直接引くと
 /// 1 回ごとにメモリ待ちになる。ここでは 4³ ボクセルのブロック単位で、存在ビット（u64）と、
-/// 存在するボクセルだけをブロック内の位置順に詰めた配列（1 個 24B）を持つ。
+/// 存在するボクセルだけをブロック内の位置順に詰めた配列（1 個 28B）を持つ。
 /// 実マップではブロックの占有率が 1 割程度なので、密な配列ではなく詰めた配列にしている。
 /// 5³ 近傍は最大 2×2×2 ブロックの参照で済み、空きマスはビット判定だけで飛ばせる。
 ///
 /// 本体と同じ値を保つため、`LOCALMap` のボクセル追加・更新・削除と平面判定結果の
 /// 書き込みで一緒に更新する。`voxel_map` を外から直接書き換えた場合は同期されない
 /// （件数がずれていれば、次の平面判定の前に作り直す）。
+///
+/// ブロックはハッシュで `SURFACE_INDEX_SHARDS` 個のシャードに分けて持つ。1 フレームの更新は
+/// 広い範囲に散らばり（1 ブロックあたり 1〜2 個）ほぼ毎回メモリ待ちになるので、
+/// シャードごとに別スレッドで更新し、メモリ待ちを重ねて隠す。
 struct SurfaceVoxelIndex {
-    bricks: FxHashMap<VoxelKey, SurfaceBrick>,
+    shards: Vec<SurfaceBrickMap>,
     len: usize,
+}
+
+type SurfaceBrickMap = FxHashMap<VoxelKey, SurfaceBrick>;
+
+const SURFACE_INDEX_SHARD_BITS: u32 = 4;
+const SURFACE_INDEX_SHARDS: usize = 1 << SURFACE_INDEX_SHARD_BITS;
+
+/// ブロックのキーからシャード番号を決める（空間的に近いブロックも散らばるようにハッシュする）。
+fn surface_index_shard(brick_key: VoxelKey) -> usize {
+    let hash = (brick_key.ix as u32).wrapping_mul(0x9E37_79B1)
+        ^ (brick_key.iy as u32).wrapping_mul(0x85EB_CA77)
+        ^ (brick_key.iz as u32).wrapping_mul(0xC2B2_AE3D);
+    (hash.wrapping_mul(0x27D4_EB2F) >> (32 - SURFACE_INDEX_SHARD_BITS)) as usize
+}
+
+fn surface_voxel_mut<'a>(
+    bricks: &'a mut SurfaceBrickMap,
+    key: &VoxelKey,
+) -> Option<&'a mut SurfaceVoxel> {
+    let brick = bricks.get_mut(&surface_brick_key(*key))?;
+    let slot = brick.slot(surface_brick_bit_of(*key))?;
+    Some(&mut brick.voxels[slot])
 }
 
 #[derive(Default)]
@@ -384,7 +410,24 @@ impl SurfaceVoxel {
     }
 }
 
+/// 新しい観測で変わったセルの値（`SurfaceVoxelIndex::apply_observations` で反映する）。
+#[derive(Debug, Clone, Copy)]
+struct SurfaceObservation {
+    key: VoxelKey,
+    mean: Point3<f32>,
+    observed_frames: u32,
+}
+
 impl SurfaceBrick {
+    /// 位置 `bit` にボクセルを追加する（まだ無いこと）。
+    fn insert_new(&mut self, bit: u32, voxel: SurfaceVoxel) {
+        let mask = 1u64 << bit;
+        debug_assert_eq!(self.occupied & mask, 0);
+        let slot = (self.occupied & (mask - 1)).count_ones() as usize;
+        self.occupied |= mask;
+        self.voxels.insert(slot, voxel);
+    }
+
     fn slot(&self, bit: u32) -> Option<usize> {
         let mask = 1u64 << bit;
         (self.occupied & mask != 0).then(|| (self.occupied & (mask - 1)).count_ones() as usize)
@@ -418,7 +461,9 @@ fn surface_brick_bit_of(key: VoxelKey) -> u32 {
 impl SurfaceVoxelIndex {
     fn from_map(map: &VoxelMap) -> Self {
         let mut index = Self {
-            bricks: FxHashMap::default(),
+            shards: (0..SURFACE_INDEX_SHARDS)
+                .map(|_| SurfaceBrickMap::default())
+                .collect(),
             len: 0,
         };
         for (key, cell) in map {
@@ -431,48 +476,150 @@ impl SurfaceVoxelIndex {
         self.len
     }
 
+    fn brick(&self, brick_key: &VoxelKey) -> Option<&SurfaceBrick> {
+        self.shards[surface_index_shard(*brick_key)].get(brick_key)
+    }
+
     fn get(&self, key: &VoxelKey) -> Option<&SurfaceVoxel> {
-        self.bricks
-            .get(&surface_brick_key(*key))?
+        self.brick(&surface_brick_key(*key))?
             .get(surface_brick_bit_of(*key))
     }
 
-    fn get_mut(&mut self, key: &VoxelKey) -> Option<&mut SurfaceVoxel> {
-        let brick = self.bricks.get_mut(&surface_brick_key(*key))?;
-        let slot = brick.slot(surface_brick_bit_of(*key))?;
-        Some(&mut brick.voxels[slot])
-    }
-
     fn upsert(&mut self, key: VoxelKey, voxel: SurfaceVoxel) {
-        let brick = self.bricks.entry(surface_brick_key(key)).or_default();
+        let brick_key = surface_brick_key(key);
+        let brick = self.shards[surface_index_shard(brick_key)]
+            .entry(brick_key)
+            .or_default();
         let bit = surface_brick_bit_of(key);
         if let Some(slot) = brick.slot(bit) {
             brick.voxels[slot] = voxel;
             return;
         }
-        let mask = 1u64 << bit;
-        let slot = (brick.occupied & (mask - 1)).count_ones() as usize;
-        brick.occupied |= mask;
-        brick.voxels.insert(slot, voxel);
+        brick.insert_new(bit, voxel);
         self.len += 1;
     }
 
-    /// 新しい観測で `cell` の平均・観測フレーム数が変わり、平面判定結果が未確定へ戻ったことを反映する。
+    /// `items` を、各キーが属するシャードごとに並列で処理する（シャードの中は直列）。
+    /// 各シャードの担当は `items` 全体を走査して自分の分だけを処理する
+    /// （振り分け用の一時配列を作らないため）。戻り値はシャードごとの `update` の集計。
+    fn par_update_by_shard<T, A>(
+        &mut self,
+        items: &[T],
+        key_of: impl Fn(&T) -> VoxelKey + Sync,
+        update: impl Fn(&mut A, &mut SurfaceBrickMap, &T) + Sync,
+    ) -> Vec<A>
+    where
+        T: Sync,
+        A: Default + Send,
+    {
+        self.shards
+            .par_iter_mut()
+            .enumerate()
+            .map(|(shard_index, bricks)| {
+                let mut accumulator = A::default();
+                for item in items {
+                    if surface_index_shard(surface_brick_key(key_of(item))) == shard_index {
+                        update(&mut accumulator, bricks, item);
+                    }
+                }
+                accumulator
+            })
+            .collect()
+    }
+
+    /// 1 フレーム分の観測（追加・更新されたセル）を反映する。同じキーは 1 回しか現れない前提。
+    ///
+    /// 観測で平面判定結果は未確定（Unknown）へ戻るので、その旨も反映する。既存セルの
     /// 評価済み記録は残す（次の遅延判定で、未評価の更新として再判定される）。
-    fn observe(&mut self, key: VoxelKey, cell: &VoxelCell) {
-        match self.get_mut(&key) {
-            Some(voxel) => {
-                voxel.mean = cell.mean;
-                voxel.observed_frames = SurfaceVoxel::saturate_observed_frames(cell.observed_frames);
-                voxel.cell_has_surface_result = cell.surface_status != SurfaceStatus::Unknown;
-            }
-            None => self.upsert(key, SurfaceVoxel::from_cell(cell)),
-        }
+    fn apply_observations(&mut self, observations: &[SurfaceObservation]) {
+        let inserted: usize = self
+            .par_update_by_shard(
+                observations,
+                |observation| observation.key,
+                |inserted: &mut usize, bricks, observation| {
+                    let brick = bricks
+                        .entry(surface_brick_key(observation.key))
+                        .or_default();
+                    let bit = surface_brick_bit_of(observation.key);
+                    match brick.slot(bit) {
+                        Some(slot) => {
+                            let voxel = &mut brick.voxels[slot];
+                            voxel.mean = observation.mean;
+                            voxel.observed_frames = observation.observed_frames;
+                            voxel.cell_has_surface_result = false;
+                        }
+                        None => {
+                            brick.insert_new(
+                                bit,
+                                SurfaceVoxel {
+                                    mean: observation.mean,
+                                    observed_frames: observation.observed_frames,
+                                    evaluation_epoch: 0,
+                                    evaluated_through_plus_one: 0,
+                                    cell_has_surface_result: false,
+                                },
+                            );
+                            *inserted += 1;
+                        }
+                    }
+                },
+            )
+            .into_iter()
+            .sum();
+        self.len += inserted;
+    }
+
+    /// 平面判定結果を評価済み記録へ反映する（`has_result`: 判定結果が Unknown 以外か）。
+    fn apply_evaluated<T: Sync>(
+        &mut self,
+        results: &[T],
+        key_and_has_result: impl Fn(&T) -> (VoxelKey, bool) + Sync,
+        epoch: u64,
+        evaluated_through_frame_id: Option<u64>,
+    ) {
+        self.par_update_by_shard(
+            results,
+            |result| key_and_has_result(result).0,
+            |_: &mut (), bricks, result| {
+                let (key, has_result) = key_and_has_result(result);
+                if let Some(voxel) = surface_voxel_mut(bricks, &key) {
+                    voxel.set_evaluated(epoch, evaluated_through_frame_id);
+                    voxel.cell_has_surface_result = has_result;
+                }
+            },
+        );
+    }
+
+    /// 未成熟の中心を Unknown として評価済みにする。本体（VoxelCell）に判定結果が
+    /// 残っていて、Unknown へ書き戻す必要があるキーを返す。
+    fn apply_immature_evaluated(
+        &mut self,
+        keys: &[VoxelKey],
+        epoch: u64,
+        evaluated_through_frame_id: u64,
+    ) -> Vec<VoxelKey> {
+        self.par_update_by_shard(
+            keys,
+            |key| *key,
+            |needs_cell_reset: &mut Vec<VoxelKey>, bricks, key| {
+                if let Some(voxel) = surface_voxel_mut(bricks, key) {
+                    voxel.set_evaluated(epoch, Some(evaluated_through_frame_id));
+                    if voxel.cell_has_surface_result {
+                        voxel.cell_has_surface_result = false;
+                        needs_cell_reset.push(*key);
+                    }
+                }
+            },
+        )
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     fn remove(&mut self, key: &VoxelKey) {
         let brick_key = surface_brick_key(*key);
-        let Some(brick) = self.bricks.get_mut(&brick_key) else {
+        let bricks = &mut self.shards[surface_index_shard(brick_key)];
+        let Some(brick) = bricks.get_mut(&brick_key) else {
             return;
         };
         let bit = surface_brick_bit_of(*key);
@@ -483,7 +630,7 @@ impl SurfaceVoxelIndex {
         brick.occupied &= !(1u64 << bit);
         self.len -= 1;
         if brick.occupied == 0 {
-            self.bricks.remove(&brick_key);
+            bricks.remove(&brick_key);
         }
     }
 
@@ -532,7 +679,7 @@ impl SurfaceVoxelIndex {
         for bz in 0..nz {
             for by in 0..ny {
                 for bx in 0..nx {
-                    bricks[(bz * ny + by) * nx + bx] = self.bricks.get(&VoxelKey {
+                    bricks[(bz * ny + by) * nx + bx] = self.brick(&VoxelKey {
                         ix: brick_low.ix + bx as i32,
                         iy: brick_low.iy + by as i32,
                         iz: brick_low.iz + bz as i32,
@@ -570,6 +717,8 @@ pub struct LOCALMap {
     pub next_frame_id: u64,
     pending_voxel_map: FxHashMap<VoxelKey, PendingVoxelCell>,
     frame_voxel_scratch: FxHashMap<VoxelKey, (Vector3<f32>, usize)>,
+    /// 平面判定用の索引へまとめて反映する観測の一時置き場（フレームごとに使い回す）。
+    surface_observation_scratch: Vec<SurfaceObservation>,
     surface_filter_config: Option<SurfaceFilterConfig>,
     surface_evaluation_epoch: u64,
     /// `enable_block_index` で有効にしたときだけ持つ。ボクセルの追加・削除に合わせて更新する。
@@ -603,6 +752,7 @@ impl LOCALMap {
             next_frame_id: 0,
             pending_voxel_map: FxHashMap::default(),
             frame_voxel_scratch: FxHashMap::default(),
+            surface_observation_scratch: Vec::new(),
             surface_filter_config: None,
             surface_evaluation_epoch: 0,
             block_index: None,
@@ -710,35 +860,48 @@ impl LOCALMap {
 
         let min_samples = self.config.min_points_per_voxel;
         let dirty_keys = frame_voxels.keys().copied().collect();
+        // 平面判定用の索引への反映は、ループ後にまとめて（シャードごとに並列で）行う。
+        let track_surface_index = self.surface_index.is_some();
+        let mut surface_observations = std::mem::take(&mut self.surface_observation_scratch);
+        surface_observations.clear();
+        if track_surface_index {
+            surface_observations.reserve(frame_voxels.len());
+        }
 
         for (key, (sum, count)) in frame_voxels.drain() {
             let frame_mean = Point3::from(sum / count as f32);
 
-            match self.voxel_map.entry(key) {
+            let cell = match self.voxel_map.entry(key) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let cell =
-                        entry.insert(VoxelCell::from_key(&key, voxel_size, frame_mean, frame_id));
-                    if let Some(index) = self.surface_index.as_mut() {
-                        index.upsert(key, SurfaceVoxel::from_cell(cell));
-                    }
                     if let Some(index) = self.block_index.as_mut() {
                         index.insert(key);
                     }
+                    entry.insert(VoxelCell::from_key(&key, voxel_size, frame_mean, frame_id))
                 }
 
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    let cell = entry.get_mut();
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let cell = entry.into_mut();
                     cell.update_statistics(frame_mean, frame_id, min_samples);
                     // 新しい観測が入ったセルは、遅延平面判定が再度完了するまで未確定。
                     cell.surface_status = SurfaceStatus::Unknown;
                     cell.surface_plane = None;
-                    if let Some(index) = self.surface_index.as_mut() {
-                        index.observe(key, cell);
-                    }
+                    cell
                 }
+            };
+            if track_surface_index {
+                surface_observations.push(SurfaceObservation {
+                    key,
+                    mean: cell.mean,
+                    observed_frames: SurfaceVoxel::saturate_observed_frames(cell.observed_frames),
+                });
             }
         }
         self.frame_voxel_scratch = frame_voxels;
+        if let Some(index) = self.surface_index.as_mut() {
+            index.apply_observations(&surface_observations);
+        }
+        surface_observations.clear();
+        self.surface_observation_scratch = surface_observations;
 
         self.next_frame_id += 1;
 
@@ -1203,26 +1366,20 @@ impl LOCALMap {
         // Rayon の評価対象には入れず、結果と評価ウォーターマークだけを更新する。
         // 評価済み記録は索引だけにあるので、本体（VoxelCell）は判定結果が残っているときだけ書く。
         let immature_fast_path_start = profile_enabled.then(Instant::now);
-        let surface_index = self
+        let needs_cell_reset = self
             .surface_index
             .as_mut()
-            .expect("surface index must be built before classification");
-        for key in immature_center_keys {
-            let Some(voxel) = surface_index.get_mut(&key) else {
-                continue;
-            };
-            voxel.set_evaluated(evaluation_epoch, Some(current_frame_id));
-            if voxel.cell_has_surface_result {
-                voxel.cell_has_surface_result = false;
-                if let Some(cell) = self.voxel_map.get_mut(&key) {
-                    cell.surface_status = SurfaceStatus::Unknown;
-                    cell.surface_plane = None;
-                }
+            .expect("surface index must be built before classification")
+            .apply_immature_evaluated(&immature_center_keys, evaluation_epoch, current_frame_id);
+        for key in needs_cell_reset {
+            if let Some(cell) = self.voxel_map.get_mut(&key) {
+                cell.surface_status = SurfaceStatus::Unknown;
+                cell.surface_plane = None;
             }
-            stats.evaluated += 1;
-            stats.unknown += 1;
-            stats.immature_fast_path += 1;
         }
+        stats.evaluated += immature_center_keys.len();
+        stats.unknown += immature_center_keys.len();
+        stats.immature_fast_path += immature_center_keys.len();
         let immature_fast_path_wall = immature_fast_path_start
             .map(|start| start.elapsed())
             .unwrap_or_default();
@@ -1346,7 +1503,8 @@ impl LOCALMap {
             .saturating_mul(neighborhood_width)
             .saturating_mul(neighborhood_width);
         let parallel_evaluation_start = profile_enabled.then(Instant::now);
-        let evaluations: Vec<(VoxelKey, SurfaceEvaluation)> = {
+        // (中心キー, 判定結果, 本体へ書き戻す必要があるか)
+        let evaluations: Vec<(VoxelKey, SurfaceEvaluation, bool)> = {
             let surface_index = self
                 .surface_index
                 .as_ref()
@@ -1375,7 +1533,7 @@ impl LOCALMap {
                         if needs_cell_write && let Some(cell) = voxel_map.get(key) {
                             std::hint::black_box((cell.surface_status, cell.surface_plane.is_some()));
                         }
-                        Some((*key, evaluation))
+                        Some((*key, evaluation, needs_cell_write))
                     },
                 )
                 .filter_map(|evaluation| evaluation)
@@ -1389,7 +1547,7 @@ impl LOCALMap {
         let evaluation_reduce_start = profile_enabled.then(Instant::now);
         let evaluation_cpu_sums = evaluations.iter().fold(
             SurfaceEvaluationTimings::default(),
-            |mut total, (_, evaluation)| {
+            |mut total, (_, evaluation, _)| {
                 total.add_assign(evaluation.timings);
                 total
             },
@@ -1404,31 +1562,42 @@ impl LOCALMap {
 
         let result_apply_start = profile_enabled.then(Instant::now);
         let mut stats = SurfaceClassificationStats::default();
+        let evaluated_keys: Vec<(VoxelKey, bool)> = evaluations
+            .iter()
+            .map(|(key, evaluation, _)| (*key, evaluation.status != SurfaceStatus::Unknown))
+            .collect();
+        let voxel_map = &mut self.voxel_map;
         let surface_index = self
             .surface_index
             .as_mut()
             .expect("surface index must be built before classification");
-        for (key, evaluation) in evaluations {
-            let Some(voxel) = surface_index.get_mut(&key) else {
-                continue;
-            };
-            voxel.set_evaluated(evaluation_epoch, current_frame_id);
-            // Unknown のままなら本体に書くことはない（評価済み記録は索引だけにある）。
-            let has_result = evaluation.status != SurfaceStatus::Unknown;
-            if has_result || voxel.cell_has_surface_result {
-                voxel.cell_has_surface_result = has_result;
-                if let Some(cell) = self.voxel_map.get_mut(&key) {
-                    cell.surface_status = evaluation.status;
-                    cell.surface_plane = evaluation.plane;
+        // 本体への判定結果の書き戻し（直列）と、索引の評価済み記録の更新（シャードごとに並列）は
+        // 別のデータなので同時に行う。本体は、Unknown のまま変わらないセルには書かない
+        // （評価済み記録は索引だけにある）。
+        rayon::join(
+            || {
+                for (key, evaluation, needs_cell_write) in &evaluations {
+                    if *needs_cell_write && let Some(cell) = voxel_map.get_mut(key) {
+                        cell.surface_status = evaluation.status;
+                        cell.surface_plane = evaluation.plane;
+                    }
+                    stats.evaluated += 1;
+                    match evaluation.status {
+                        SurfaceStatus::Unknown => stats.unknown += 1,
+                        SurfaceStatus::Planar => stats.planar += 1,
+                        SurfaceStatus::NonPlanar => stats.non_planar += 1,
+                    }
                 }
-            }
-            stats.evaluated += 1;
-            match evaluation.status {
-                SurfaceStatus::Unknown => stats.unknown += 1,
-                SurfaceStatus::Planar => stats.planar += 1,
-                SurfaceStatus::NonPlanar => stats.non_planar += 1,
-            }
-        }
+            },
+            || {
+                surface_index.apply_evaluated(
+                    &evaluated_keys,
+                    |(key, has_result)| (*key, *has_result),
+                    evaluation_epoch,
+                    current_frame_id,
+                )
+            },
+        );
         let result_apply_wall = result_apply_start
             .map(|start| start.elapsed())
             .unwrap_or_default();
@@ -2443,8 +2612,9 @@ mod tests {
             .expect("surface index must be built");
         assert_eq!(index.len(), map.voxel_map.len());
         let indexed: usize = index
-            .bricks
-            .values()
+            .shards
+            .iter()
+            .flat_map(|bricks| bricks.values())
             .map(|brick| {
                 assert_eq!(brick.occupied.count_ones() as usize, brick.voxels.len());
                 assert_ne!(brick.occupied, 0, "empty bricks must be dropped");
