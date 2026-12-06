@@ -157,32 +157,20 @@ struct GrayImage {
 }
 
 impl GrayImage {
+    /// 行ごとに並列に変換する（各画素の計算は逐次と同じなので値も一致する）。
     fn from_rgb(image: &RgbImage) -> Self {
-        Self {
-            width: image.width() as usize,
-            height: image.height() as usize,
-            pixels: image
-                .pixels()
-                .map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
-                .collect(),
-        }
-    }
-
-    fn half(&self) -> Self {
-        let width = self.width / 2;
-        let height = self.height / 2;
-        let mut pixels = Vec::with_capacity(width * height);
-        for y in 0..height {
-            for x in 0..width {
-                let i = 2 * y * self.width + 2 * x;
-                pixels.push(
-                    (self.pixels[i]
-                        + self.pixels[i + 1]
-                        + self.pixels[i + self.width]
-                        + self.pixels[i + self.width + 1])
-                        * 0.25,
-                );
-            }
+        let width = image.width() as usize;
+        let height = image.height() as usize;
+        let mut pixels = vec![0.0f32; width * height];
+        if width > 0 {
+            pixels
+                .par_chunks_mut(width)
+                .zip(image.as_raw().par_chunks(3 * width))
+                .for_each(|(out, rgb)| {
+                    for (value, p) in out.iter_mut().zip(rgb.chunks_exact(3)) {
+                        *value = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                    }
+                });
         }
         Self {
             width,
@@ -191,11 +179,44 @@ impl GrayImage {
         }
     }
 
+    /// 2×2 平均で半分の大きさにする。行ごとに並列（各画素の計算は逐次と同じ）。
+    fn half(&self) -> Self {
+        let width = self.width / 2;
+        let height = self.height / 2;
+        let mut pixels = vec![0.0f32; width * height];
+        if width > 0 {
+            pixels
+                .par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(y, out)| {
+                    for (x, value) in out.iter_mut().enumerate() {
+                        let i = 2 * y * self.width + 2 * x;
+                        *value = (self.pixels[i]
+                            + self.pixels[i + 1]
+                            + self.pixels[i + self.width]
+                            + self.pixels[i + self.width + 1])
+                            * 0.25;
+                    }
+                });
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    /// 平均輝度。行ごとの和を並列に求め、行の順に足す（スレッド数によらず同じ値）。
     fn mean(&self) -> f64 {
-        if self.pixels.is_empty() {
+        if self.pixels.is_empty() || self.width == 0 {
             return 0.0;
         }
-        self.pixels.iter().map(|&v| v as f64).sum::<f64>() / self.pixels.len() as f64
+        let row_sums: Vec<f64> = self
+            .pixels
+            .par_chunks(self.width)
+            .map(|row| row.iter().map(|&v| v as f64).sum::<f64>())
+            .collect();
+        row_sums.iter().sum::<f64>() / self.pixels.len() as f64
     }
 
     /// Bilinear intensity and its exact within-cell derivative. Subpixel
@@ -1092,6 +1113,87 @@ impl VisualSystem {
     }
 }
 
+/// 1 パッチ分のコストの和（パッチ内は画素順に足す）。
+#[derive(Debug, Clone, Copy, Default)]
+struct PatchCost {
+    cost: f64,
+    squared_error: f64,
+    pixels: usize,
+}
+
+/// 1 パッチ分の正規方程式への寄与（情報行列は上三角だけ。パッチ内は画素順に足す）。
+#[derive(Debug, Clone, Copy, Default)]
+struct PatchContribution {
+    cost: PatchCost,
+    information: [[f64; ERROR_STATE_DIM]; ERROR_STATE_DIM],
+    rhs: [f64; ERROR_STATE_DIM],
+}
+
+/// 1 画素の Huber 重み（情報量込み）と、コストへの寄与。
+fn weighted_pixel(config: &VisualAlignmentConfig, residual: f64) -> (f64, f64) {
+    let information_per_pixel = 1.0 / (config.patch_sigma.powi(2) * PATCH_PIXELS as f64);
+    let (weight, loss) = huber(residual, config.huber_delta);
+    (weight * information_per_pixel, loss * information_per_pixel)
+}
+
+fn patch_cost(config: &VisualAlignmentConfig, residuals: &[f64; PATCH_PIXELS]) -> PatchCost {
+    let mut cost = PatchCost::default();
+    for &residual in residuals {
+        cost.cost += weighted_pixel(config, residual).1;
+        cost.squared_error += residual * residual;
+        cost.pixels += 1;
+    }
+    cost
+}
+
+fn patch_contribution(
+    config: &VisualAlignmentConfig,
+    evaluation: &PatchEvaluation,
+) -> PatchContribution {
+    let mut contribution = PatchContribution {
+        cost: patch_cost(config, &evaluation.residuals),
+        ..PatchContribution::default()
+    };
+    for (j, &residual) in evaluation.jacobians.iter().zip(&evaluation.residuals) {
+        let w = weighted_pixel(config, residual).0;
+        let weighted_residual = w * residual;
+        for row in 0..ERROR_STATE_DIM {
+            contribution.rhs[row] -= j[row] * weighted_residual;
+            let weighted_j = w * j[row];
+            let information_row = &mut contribution.information[row];
+            for col in row..ERROR_STATE_DIM {
+                information_row[col] += weighted_j * j[col];
+            }
+        }
+    }
+    contribution
+}
+
+impl VisualSystem {
+    fn empty() -> Self {
+        Self {
+            information: Matrix15::zeros(),
+            rhs: Vector15::zeros(),
+            cost: 0.0,
+            squared_error: 0.0,
+            pixels: 0,
+        }
+    }
+
+    fn add_cost(&mut self, cost: &PatchCost) {
+        self.cost += cost.cost;
+        self.squared_error += cost.squared_error;
+        self.pixels += cost.pixels;
+    }
+}
+
+/// K のパッチ `indices` の残差から、正規方程式（とコスト）を作る。
+///
+/// パッチごとの寄与（評価・ヤコビアン・情報行列への足し込み）は独立なので並列に計算し、
+/// その場で 15×15 の和にする（ヤコビアンがキャッシュに載っているうちに足すため）。
+/// 全体の和はパッチ順に足すので、値はスレッド数によらず一致する。
+/// A fixed patch/pixel set is used across each level and its line search.
+/// If a candidate loses a patch, reject it instead of rewarding lost data.
 fn build_system(
     config: &VisualAlignmentConfig,
     keyframe: &Keyframe,
@@ -1101,120 +1203,49 @@ fn build_system(
     pose: &Matrix4<f64>,
     linearization: Option<&CameraLinearization>,
 ) -> Option<VisualSystem> {
-    let mut system = VisualSystem {
-        information: Matrix15::zeros(),
-        rhs: Vector15::zeros(),
-        cost: 0.0,
-        squared_error: 0.0,
-        pixels: 0,
-    };
-    let information_per_pixel = 1.0 / (config.patch_sigma.powi(2) * PATCH_PIXELS as f64);
-    // 1 画素分のコストを足し、正規方程式に使う重みを返す。
-    let add_pixel_cost = |system: &mut VisualSystem, residual: f64| {
-        let (weight, loss) = huber(residual, config.huber_delta);
-        system.cost += loss * information_per_pixel;
-        system.squared_error += residual * residual;
-        system.pixels += 1;
-        weight * information_per_pixel
-    };
     let patch = |index: usize| &keyframe.points[index].patches[level_index];
+    let mut system = VisualSystem::empty();
 
-    // パッチの評価（投影・輝度・ヤコビアン）はパッチごとに独立なので並列に行い、元の順に並べる。
-    // 和はどれもパッチ順・画素順に足す（1 パッチずつ逐次に足していた頃と同じ順序なので、
-    // 値もビット単位で一致する）。
-    // A fixed patch/pixel set is used across each level and its line search.
-    // If a candidate loses a patch, reject it instead of rewarding lost data.
     let Some(linearization) = linearization else {
-        // 直線探索などのコストだけの評価。ヤコビアンは使わないので残差だけを集める。
-        let mut residuals: Vec<Option<[f64; PATCH_PIXELS]>> = Vec::new();
+        // 直線探索などのコストだけの評価。ヤコビアンは使わないので残差だけを使う。
+        let mut costs: Vec<Option<PatchCost>> = Vec::new();
         indices
             .par_iter()
-            .map(|&index| evaluate_patch(patch(index), level, pose, None).map(|e| e.residuals))
-            .collect_into_vec(&mut residuals);
-        for patch_residuals in &residuals {
-            for &residual in patch_residuals.as_ref()? {
-                add_pixel_cost(&mut system, residual);
-            }
+            .map(|&index| {
+                evaluate_patch(patch(index), level, pose, None)
+                    .map(|evaluation| patch_cost(config, &evaluation.residuals))
+            })
+            .collect_into_vec(&mut costs);
+        for cost in &costs {
+            system.add_cost(cost.as_ref()?);
         }
         return Some(system);
     };
 
-    let mut evaluations: Vec<Option<PatchEvaluation>> = Vec::new();
+    let mut contributions: Vec<Option<PatchContribution>> = Vec::new();
     indices
         .par_iter()
-        .map(|&index| evaluate_patch(patch(index), level, pose, Some(linearization)))
-        .collect_into_vec(&mut evaluations);
-    if evaluations.iter().any(Option::is_none) {
-        return None;
-    }
-    let evaluations: Vec<&PatchEvaluation> = evaluations.iter().flatten().collect();
-    let mut weights = Vec::with_capacity(evaluations.len() * PATCH_PIXELS);
-    for evaluation in &evaluations {
-        for &residual in &evaluation.residuals {
-            weights.push(add_pixel_cost(&mut system, residual));
+        .map(|&index| {
+            evaluate_patch(patch(index), level, pose, Some(linearization))
+                .map(|evaluation| patch_contribution(config, &evaluation))
+        })
+        .collect_into_vec(&mut contributions);
+    for contribution in &contributions {
+        let contribution = contribution.as_ref()?;
+        system.add_cost(&contribution.cost);
+        for row in 0..ERROR_STATE_DIM {
+            system.rhs[row] += contribution.rhs[row];
+            for col in row..ERROR_STATE_DIM {
+                system.information[(row, col)] += contribution.information[row][col];
+            }
         }
     }
-    add_normal_equations(&mut system, &evaluations, &weights);
     for row in 1..ERROR_STATE_DIM {
         for col in 0..row {
             system.information[(row, col)] = system.information[(col, row)];
         }
     }
     Some(system)
-}
-
-/// 情報行列の上三角と右辺を足す。各要素はパッチ順・画素順の和で、要素どうしは独立している。
-/// 行をスレッド数ぶんのグループに分けて並列に計算する。どの要素も足す順序は逐次の場合と
-/// 同じなので、値はスレッド数によらず一致する（各グループは評価結果を 1 回だけ読む）。
-fn add_normal_equations(
-    system: &mut VisualSystem,
-    evaluations: &[&PatchEvaluation],
-    weights: &[f64],
-) {
-    let groups = balanced_row_groups(rayon::current_num_threads());
-    let sums: Vec<Vec<(usize, [f64; ERROR_STATE_DIM], f64)>> = groups
-        .par_iter()
-        .with_max_len(1)
-        .map(|rows| {
-            let mut information = vec![[0.0f64; ERROR_STATE_DIM]; rows.len()];
-            let mut rhs = vec![0.0f64; rows.len()];
-            let pixels = evaluations
-                .iter()
-                .flat_map(|evaluation| evaluation.jacobians.iter().zip(&evaluation.residuals));
-            for ((j, &residual), &w) in pixels.zip(weights) {
-                for (k, &row) in rows.iter().enumerate() {
-                    rhs[k] -= j[row] * (w * residual);
-                    for col in row..ERROR_STATE_DIM {
-                        information[k][col] += w * j[row] * j[col];
-                    }
-                }
-            }
-            rows.iter()
-                .enumerate()
-                .map(|(k, &row)| (row, information[k], rhs[k]))
-                .collect()
-        })
-        .collect();
-    for (row, information, rhs) in sums.into_iter().flatten() {
-        system.rhs[row] = rhs;
-        for (col, &value) in information.iter().enumerate().skip(row) {
-            system.information[(row, col)] = value;
-        }
-    }
-}
-
-/// 行 r が受け持つ要素（情報行列の上三角 15 − r 個と右辺 1 個）の数がそろうように、
-/// 行を `groups` 個に分ける（要素の多い行から、いちばん空いているグループへ入れる）。
-fn balanced_row_groups(groups: usize) -> Vec<Vec<usize>> {
-    let groups = groups.clamp(1, ERROR_STATE_DIM);
-    let mut rows_of = vec![Vec::new(); groups];
-    let mut load = vec![0usize; groups];
-    for row in 0..ERROR_STATE_DIM {
-        let group = (0..groups).min_by_key(|&g| (load[g], g)).unwrap_or(0);
-        rows_of[group].push(row);
-        load[group] += ERROR_STATE_DIM - row + 1;
-    }
-    rows_of
 }
 
 /// K の見えているパッチに今の画像を合わせ、採用できれば ESKF を更新する。
@@ -2092,7 +2123,9 @@ mod tests {
         );
     }
 
-    /// 並列化する前の `build_system`（1 パッチずつ評価して、その場で足していく）。
+    /// `build_system` の逐次版。`per_patch` なら `build_system` と同じ順（パッチ内を画素順に
+    /// 足してから、パッチ順に足す）、そうでなければ全画素を 1 本の和として足す（並列化前の順）。
+    #[allow(clippy::too_many_arguments)]
     fn sequential_build_system_reference(
         config: &VisualAlignmentConfig,
         keyframe: &Keyframe,
@@ -2101,14 +2134,9 @@ mod tests {
         level: &ImageLevel,
         pose: &Matrix4<f64>,
         linearization: Option<&CameraLinearization>,
+        per_patch: bool,
     ) -> Option<VisualSystem> {
-        let mut system = VisualSystem {
-            information: Matrix15::zeros(),
-            rhs: Vector15::zeros(),
-            cost: 0.0,
-            squared_error: 0.0,
-            pixels: 0,
-        };
+        let mut system = VisualSystem::empty();
         let information_per_pixel = 1.0 / (config.patch_sigma.powi(2) * PATCH_PIXELS as f64);
         for &index in indices {
             let evaluation = evaluate_patch(
@@ -2117,20 +2145,33 @@ mod tests {
                 pose,
                 linearization,
             )?;
+            let mut patch = VisualSystem::empty();
+            let target = if per_patch { &mut patch } else { &mut system };
             for i in 0..PATCH_PIXELS {
                 let residual = evaluation.residuals[i];
                 let (weight, loss) = huber(residual, config.huber_delta);
-                system.cost += loss * information_per_pixel;
-                system.squared_error += residual * residual;
-                system.pixels += 1;
+                target.cost += loss * information_per_pixel;
+                target.squared_error += residual * residual;
+                target.pixels += 1;
                 if linearization.is_some() {
                     let j = evaluation.jacobians[i];
                     let w = weight * information_per_pixel;
-                    system.rhs -= j * (w * residual);
+                    target.rhs -= j * (w * residual);
                     for row in 0..ERROR_STATE_DIM {
                         for col in row..ERROR_STATE_DIM {
-                            system.information[(row, col)] += w * j[row] * j[col];
+                            target.information[(row, col)] += w * j[row] * j[col];
                         }
+                    }
+                }
+            }
+            if per_patch {
+                system.cost += patch.cost;
+                system.squared_error += patch.squared_error;
+                system.pixels += patch.pixels;
+                system.rhs += patch.rhs;
+                for row in 0..ERROR_STATE_DIM {
+                    for col in row..ERROR_STATE_DIM {
+                        system.information[(row, col)] += patch.information[(row, col)];
                     }
                 }
             }
@@ -2158,27 +2199,30 @@ mod tests {
         }
     }
 
-    #[test]
-    fn row_groups_cover_every_row_once_and_balance_the_work() {
-        for groups in 1..=20 {
-            let rows_of = balanced_row_groups(groups);
-            assert_eq!(rows_of.len(), groups.clamp(1, ERROR_STATE_DIM));
-            let mut all: Vec<usize> = rows_of.iter().flatten().copied().collect();
-            all.sort_unstable();
-            assert_eq!(all, (0..ERROR_STATE_DIM).collect::<Vec<_>>());
+    /// 足す順序の違い（丸め誤差）を除いて一致するか。
+    fn assert_close_system(actual: &VisualSystem, expected: &VisualSystem) {
+        let close = |a: f64, e: f64, scale: f64| (a - e).abs() <= 1e-12 * scale;
+        assert_eq!(actual.pixels, expected.pixels);
+        assert!(close(actual.cost, expected.cost, expected.cost.abs()));
+        assert!(close(
+            actual.squared_error,
+            expected.squared_error,
+            expected.squared_error.abs()
+        ));
+        let rhs_scale = expected.rhs.amax();
+        for (a, e) in actual.rhs.iter().zip(expected.rhs.iter()) {
+            assert!(close(*a, *e, rhs_scale), "rhs {a} vs {e}");
         }
-        let loads: Vec<usize> = balanced_row_groups(4)
-            .iter()
-            .map(|rows| rows.iter().map(|row| ERROR_STATE_DIM - row + 1).sum())
-            .collect();
-        assert!(
-            loads.iter().max().unwrap() - loads.iter().min().unwrap() <= 2,
-            "{loads:?}"
-        );
+        let information_scale = expected.information.amax();
+        for (a, e) in actual.information.iter().zip(expected.information.iter()) {
+            assert!(close(*a, *e, information_scale), "information {a} vs {e}");
+        }
     }
 
     #[test]
     fn parallel_build_system_matches_sequential_bit_for_bit_for_any_thread_count() {
+        // build_system は「パッチ内を画素順、パッチ間をパッチ順」に足す。その順の逐次計算と
+        // ビット単位で一致し（スレッド数によらない）、全画素を 1 本で足す順とも丸め誤差内で一致する。
         let camera = camera();
         let cfg = config();
         let map = planar_map(5.0, 5.0, 4.0, 0.05);
@@ -2219,17 +2263,22 @@ mod tests {
 
         for (level_index, level) in images.iter().enumerate() {
             for lin in [Some(&linearization), None] {
-                let expected = sequential_build_system_reference(
-                    &cfg,
-                    &keyframe,
-                    &indices,
-                    level_index,
-                    level,
-                    &linearization.pose,
-                    lin,
-                )
-                .unwrap();
+                let reference = |per_patch| {
+                    sequential_build_system_reference(
+                        &cfg,
+                        &keyframe,
+                        &indices,
+                        level_index,
+                        level,
+                        &linearization.pose,
+                        lin,
+                        per_patch,
+                    )
+                    .unwrap()
+                };
+                let expected = reference(true);
                 assert!(expected.squared_error > 0.0);
+                assert_close_system(&expected, &reference(false));
                 for threads in [1, 3, 4] {
                     let pool = rayon::ThreadPoolBuilder::new()
                         .num_threads(threads)
@@ -2251,6 +2300,67 @@ mod tests {
                     assert_same_system(&actual, &expected);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn parallel_pyramid_and_mean_match_sequential_bit_for_bit() {
+        let (width, height) = (67u32, 45u32);
+        let rgb = RgbImage::from_fn(width, height, |x, y| {
+            Rgb([
+                ((x * 37 + y * 11) % 256) as u8,
+                ((x * 5 + y * 71) % 256) as u8,
+                ((x * y + 13) % 256) as u8,
+            ])
+        });
+        let sequential_gray: Vec<f32> = rgb
+            .pixels()
+            .map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
+            .collect();
+        let sequential_half = |image: &GrayImage| {
+            let (w, h) = (image.width / 2, image.height / 2);
+            let mut pixels = Vec::with_capacity(w * h);
+            for y in 0..h {
+                for x in 0..w {
+                    let i = 2 * y * image.width + 2 * x;
+                    pixels.push(
+                        (image.pixels[i]
+                            + image.pixels[i + 1]
+                            + image.pixels[i + image.width]
+                            + image.pixels[i + image.width + 1])
+                            * 0.25,
+                    );
+                }
+            }
+            (w, h, pixels)
+        };
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+
+        for threads in [1, 3, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let (gray, half, mean) = pool.install(|| {
+                let gray = GrayImage::from_rgb(&rgb);
+                let half = gray.half();
+                let mean = gray.mean();
+                (gray, half, mean)
+            });
+            assert_eq!(bits(&gray.pixels), bits(&sequential_gray));
+            let (w, h, expected_half) = sequential_half(&gray);
+            assert_eq!((half.width, half.height), (w, h));
+            assert_eq!(bits(&half.pixels), bits(&expected_half));
+            // 行ごとの和を行の順に足した値。
+            let row_sums: f64 = gray
+                .pixels
+                .chunks(gray.width)
+                .map(|row| row.iter().map(|&v| v as f64).sum::<f64>())
+                .sum();
+            assert_eq!(
+                mean.to_bits(),
+                (row_sums / gray.pixels.len() as f64).to_bits()
+            );
         }
     }
 
